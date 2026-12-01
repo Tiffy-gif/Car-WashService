@@ -804,21 +804,17 @@ class PosApi {
     /**
      * Technical Screen: Fetch technical jobs, queue, tasks, and checklists
      */
-    static async getTechnicalJobs(staffId = null) {
-        const user = PosStorage.getUser();
-        const sid = staffId || user?.id || null;
-        return await this.request('get_technical_jobs', { staff_id: sid });
+    static async getTechnicalJobs() {
+        return await this.request('get_technical_jobs', {});
     }
 
     /**
      * Technical Handshake: Receive vehicle from wash
      */
     static async receiveFromWash(orderId, bayId = 4) {
-        const user = PosStorage.getUser();
         return await this.request('receive_from_wash', {
             order_id: orderId,
-            bay_id: bayId,
-            staff_id: user?.id || null
+            bay_id: bayId
         });
     }
 
@@ -826,37 +822,31 @@ class PosApi {
      * Technical: Start task
      */
     static async startTechTask(taskId) {
-        const user = PosStorage.getUser();
         return await this.request('start_tech_task', {
-            task_id: taskId,
-            staff_id: user?.id || null
+            task_id: taskId
         });
     }
 
     /**
      * Technical: Finish task
      */
-    static async finishTechTask(taskId, actualOil = null) {
-        const user = PosStorage.getUser();
+    static async finishTechTask(taskId, actualOil = null, oilProductId = null) {
         return await this.request('finish_tech_task', {
             task_id: taskId,
             actual_oil_used: actualOil,
-            staff_id: user?.id || null
+            oil_product_id: oilProductId
         });
     }
 
     /**
      * Technical: Update checklist item
      */
-    static async updateChecklistItem(itemId, status, measurementValue = '', photoBase64 = null, notes = '') {
-        const user = PosStorage.getUser();
+    static async updateChecklistItem(itemId, status, measurementValue = '', notes = '') {
         return await this.request('update_checklist_item', {
             item_id: itemId,
             status,
             measurement_value: measurementValue,
-            photo_base64: photoBase64,
-            notes,
-            staff_id: user?.id || null
+            notes
         });
     }
 
@@ -864,10 +854,8 @@ class PosApi {
      * Technical: Quick pass all checklist items
      */
     static async passAllInspection(orderId) {
-        const user = PosStorage.getUser();
         return await this.request('pass_all_inspection', {
-            order_id: orderId,
-            staff_id: user?.id || null
+            order_id: orderId
         });
     }
 
@@ -875,14 +863,12 @@ class PosApi {
      * Technical: Request parts from warehouse
      */
     static async requestParts(orderId, productId, qty = 1, notes = '', taskId = null) {
-        const user = PosStorage.getUser();
         return await this.request('request_parts', {
             order_id: orderId,
             product_id: productId,
             qty,
             notes,
-            task_id: taskId,
-            staff_id: user?.id || null
+            task_id: taskId
         });
     }
 
@@ -890,11 +876,9 @@ class PosApi {
      * Technical: Finish full job order
      */
     static async finishTechJob(orderId, tookLonger = null) {
-        const user = PosStorage.getUser();
         return await this.request('finish_tech_job', {
             order_id: orderId,
-            took_longer: tookLonger,
-            staff_id: user?.id || null
+            took_longer: tookLonger
         });
     }
 

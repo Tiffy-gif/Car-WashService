@@ -9932,21 +9932,6 @@ body.role-cashier .blind-obscured {
   color: white;
 }
 
-.checklist-photo-box {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.5rem;
-  margin-top: 0.5rem;
-}
-
-.checklist-photo-thumb {
-  width: 48px;
-  height: 48px;
-  border-radius: 6px;
-  object-fit: cover;
-  border: 1px solid var(--border, #cbd5e1);
-}
-
 .btn-send-tech {
   background: #0284c7;
   color: white;
@@ -14117,6 +14102,10 @@ body {
   display: inline-flex;
   align-items: center;
   gap: 0.35rem;
+}
+
+.timer-clock.is-overdue {
+  color: #dc2626;
 }
 
 .timer-sub {
@@ -24673,3 +24662,38 @@ body.pos-vk-dragging * {
 
 
 
+
+/* Keep the technician oil controls usable on narrow workstation/tablet widths. */
+@media (max-width: 1100px) {
+  .quick-controls-row {
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .fluid-pill {
+    flex: 1 1 100%;
+    flex-wrap: wrap;
+    min-width: 0;
+    white-space: normal;
+  }
+
+  #oilProductSelect {
+    flex: 1 1 12rem;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .fluid-adjuster {
+    min-width: 0;
+  }
+
+  #oilVolInput {
+    width: 4.5rem !important;
+    max-width: 20vw;
+    box-sizing: border-box;
+  }
+
+  .btn-parts-pill {
+    max-width: 100%;
+  }
+}

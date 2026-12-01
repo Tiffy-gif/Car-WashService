@@ -119,7 +119,6 @@ class BayManager {
             item_name VARCHAR(100) NOT NULL,
             status VARCHAR(20) NOT NULL DEFAULT 'pending',
             measurement_value VARCHAR(50) DEFAULT NULL,
-            photo_url VARCHAR(255) DEFAULT NULL,
             is_mandatory TINYINT(1) NOT NULL DEFAULT 1,
             notes TEXT DEFAULT NULL,
             checked_by_id INT DEFAULT NULL,
@@ -128,6 +127,20 @@ class BayManager {
             created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
             updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
         ) {$charsetEngine}");
+
+        // Inspection photo evidence is no longer part of technician workflow.
+        try {
+            if ($isSqlite) {
+                $inspectionColumns = array_column($pdo->query('PRAGMA table_info(inspection_checklists)')->fetchAll(PDO::FETCH_ASSOC), 'name');
+            } else {
+                $inspectionColumns = $pdo->query('SHOW COLUMNS FROM inspection_checklists')->fetchAll(PDO::FETCH_COLUMN);
+            }
+            if (in_array('photo_url', $inspectionColumns, true)) {
+                $pdo->exec('ALTER TABLE inspection_checklists DROP COLUMN photo_url');
+            }
+        } catch (Throwable $e) {
+            // Retain compatibility with older SQLite versions; application code no longer reads or writes this field.
+        }
 
         // 4. Ensure columns on bays table
         if (!$isSqlite) {

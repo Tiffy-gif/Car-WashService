@@ -4103,9 +4103,11 @@ class PosApp {
      */
     static updateUserHeaderInfo() {
         if (!this.currentUser) return;
-        const isWasher = String(this.currentUser.role || '').toLowerCase() === 'washer';
+        const roleKey = String(this.currentUser.role || '').toLowerCase();
+        const isWasher = roleKey === 'washer';
+        const isTechnician = ['mechanic', 'technical', 'technician'].includes(roleKey);
         const cashierActionsButton = document.getElementById('btnOpenCashierActions');
-        if (cashierActionsButton) cashierActionsButton.style.display = isWasher ? 'none' : 'inline-flex';
+        if (cashierActionsButton) cashierActionsButton.style.display = (isWasher || isTechnician) ? 'none' : 'inline-flex';
         const roleName = this.currentUser.role_name_km && I18nManager.getLang() === 'km'
             ? this.currentUser.role_name_km
             : (this.currentUser.role_name_en && I18nManager.getLang() === 'en'
@@ -12866,6 +12868,7 @@ class PosApp {
                     </td>
                     <td style="font-size: 0.84rem; max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-main);" title="${this.escapeHtml(ord.item_names || 'Standard Service')}">
                         ${this.escapeHtml(ord.item_names || 'Standard Service')}
+                        ${ord.technician_recommendations ? `<div style="white-space: normal; color: #b45309; font-size: 0.72rem; margin-top: 4px;" title="Technician findings for cashier review"><i class="fa-solid fa-triangle-exclamation"></i> Recommendation to offer: ${this.escapeHtml(ord.technician_recommendations)}</div>` : ''}
                     </td>
                     <td style="text-align: right; font-weight: 800; font-size: 0.95rem; color: var(--primary); white-space: nowrap;">
                         $${totalNum.toFixed(2)}
@@ -13108,9 +13111,8 @@ class PosApp {
     // TECHNICAL & MECHANIC SCREEN (Requirements 3: Handover, Tasks, Checklist, Camera, Parts, Badges)
     // ========================================================
     static currentTechData = null;
-    static checklistPhotos = {};
     static currentMechanicTab = 'queue';
-    static activeOilLiters = 4.2;
+    static activeOilLiters = null;
     static selectedActiveJobIndex = 0;
     static techTimerInterval = null;
 
@@ -13133,13 +13135,13 @@ class PosApp {
     }
 
     static handleAdjustOil(delta) {
-        if (!this.activeOilLiters) this.activeOilLiters = 4.2;
-        this.activeOilLiters = Math.max(0.5, Math.round((parseFloat(this.activeOilLiters) + delta) * 10) / 10);
-        const disp = document.getElementById('oilVolDisplay');
-        if (disp) disp.textContent = `${this.activeOilLiters.toFixed(1)} L`;
+        const input = document.getElementById('oilVolInput');
+        const currentValue = Number.isFinite(parseFloat(input?.value)) ? parseFloat(input.value) : 0;
+        this.activeOilLiters = Math.max(0, Math.round((currentValue + delta) * 10) / 10);
+        if (input) input.value = this.activeOilLiters > 0 ? this.activeOilLiters.toFixed(1) : '';
     }
 
-    static updateLiftTimer(startTimeStr) {
+    static updateLiftTimer(startTimeStr, targetMinutes = 30) {
         const timerEl = document.getElementById('liftTimer');
         if (!timerEl) return;
         if (!startTimeStr) {
@@ -13152,6 +13154,7 @@ class PosApp {
         const mins = Math.floor(diffSec / 60);
         const secs = diffSec % 60;
         timerEl.textContent = `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+        timerEl.classList.toggle('is-overdue', diffSec > Math.max(1, Number(targetMinutes) || 30) * 60);
     }
 
     static selectActiveJob(idx) {
@@ -13311,6 +13314,9 @@ class PosApp {
                         const ord = primaryJob.order;
                         const tasks = primaryJob.tasks || [];
                         const checklists = primaryJob.checklists || [];
+                        const engineOilProducts = this.currentTechData?.available_engine_oils || [];
+                        const defaultOilProduct = engineOilProducts.find(product => Number(product.stock_qty) > 0) || engineOilProducts[0];
+                        const oilProductOptions = engineOilProducts.map(product => `<option value="${Number(product.id)}" ${defaultOilProduct && Number(defaultOilProduct.id) === Number(product.id) ? 'selected' : ''}>${this.escapeHtml(product.name_en)} · ${Number(product.stock_qty)} ${this.escapeHtml(product.unit || 'units')} available</option>`).join('');
                         const totalTasks = tasks.length;
                         const doneTasks = tasks.filter(t => t.status === 'completed').length;
                         const taskPercent = totalTasks > 0 ? Math.round((doneTasks / totalTasks) * 100) : 0;
@@ -13318,7 +13324,7 @@ class PosApp {
 
                         // Start timer ticker
                         if (ord.started_at) {
-                            this.techTimerInterval = setInterval(() => PosApp.updateLiftTimer(ord.started_at), 1000);
+                            this.techTimerInterval = setInterval(() => PosApp.updateLiftTimer(ord.started_at, ord.estimated_duration_minutes || ord.target_minutes || 30), 1000);
                         }
 
                         // Vehicle switcher row if multiple active jobs
@@ -13376,7 +13382,8 @@ class PosApp {
                         const oilDispensedTxt = isKm ? 'ប្រេងម៉ាស៊ីនចាក់រួច៖' : 'Engine Oil Dispensed:';
                         const partsPendingTxt = isKm ? 'រង់ចាំគ្រឿងបន្លាស់' : 'Parts Pending';
                         const reqPartsTxt = isKm ? 'ស្នើសុំគ្រឿងបន្លាស់ / ប្រេង' : 'Request Spare / Oil';
-                        const completeBtnTxt = isKm ? 'បញ្ចប់ការងារ &amp; បញ្ជូនទៅ QC' : 'COMPLETE SERVICE &amp; HANDOVER TO QC';
+                        const completeBtnTxt = primaryJob.has_wash_service ? 'Finish &amp; Send to Wash' : 'Finish &amp; Ready for Pick Up';
+                        const defaultOilLiters = Number(ord.oil_capacity_liters) > 0 ? Number(ord.oil_capacity_liters).toFixed(1) : '';
                         const notesBtnTxt = isKm ? 'កំណត់ចំណាំ' : 'Notes';
 
                         liftCol.innerHTML = `
@@ -13428,15 +13435,18 @@ class PosApp {
 
                                 <!-- Big Quick Oil Dispenser & Parts Bar -->
                                 <div class="quick-controls-row">
-                                    <div class="fluid-pill">
+                                    ${tasks.some(task => task.task_type === 'oil_change') ? `<div class="fluid-pill">
                                         <i class="fa-solid fa-oil-can" style="color: #ea580c; font-size: 1.25rem;"></i>
                                         <span>${oilDispensedTxt}</span>
+                                        <select id="oilProductSelect" aria-label="Engine oil product" required>
+                                            <option value="">Select oil product</option>${oilProductOptions}
+                                        </select>
                                         <div class="fluid-adjuster">
-                                            <button type="button" class="btn-big-step" onclick="PosApp.handleAdjustOil(-0.1)">-</button>
-                                            <strong class="mono" id="oilVolDisplay" style="color: #c2410c; min-width: 4rem; text-align: center; font-size: 1.15rem;">${(this.activeOilLiters || 4.2).toFixed(1)} L</strong>
-                                            <button type="button" class="btn-big-step" onclick="PosApp.handleAdjustOil(+0.1)">+</button>
+                                            <button type="button" class="btn-big-step" onclick="PosApp.handleAdjustOil(-0.1)" aria-label="Decrease actual oil used">-</button>
+                                            <input type="number" id="oilVolInput" min="0.1" step="0.1" inputmode="decimal" placeholder="Actual L" value="${defaultOilLiters}" style="width: 4.5rem; max-width: 20vw; box-sizing: border-box; text-align: center;" aria-label="Actual oil used in liters">
+                                            <button type="button" class="btn-big-step" onclick="PosApp.handleAdjustOil(+0.1)" aria-label="Increase actual oil used">+</button>
                                         </div>
-                                    </div>
+                                    </div>` : ''}
 
                                     <button type="button" class="btn-parts-pill" onclick="PosApp.openRequestPartsModal(${ord.id}, '${this.escapeHtml(ord.plate_number)}')">
                                         <i class="fa-solid fa-boxes-stacked" style="color: #0284c7; font-size: 1.1rem;"></i>
@@ -13458,7 +13468,7 @@ class PosApp {
                         `;
 
                         // Initial timer text
-                        PosApp.updateLiftTimer(ord.started_at);
+                        PosApp.updateLiftTimer(ord.started_at, ord.estimated_duration_minutes || ord.target_minutes || 30);
                     }
                 }
 
@@ -13536,16 +13546,28 @@ class PosApp {
                         `;
                     } else {
                         const passAllTxt = isKm ? 'ជាប់ទាំងអស់គ្រប់ចំណុចត្រួតពិនិត្យ' : 'PASS ALL INSPECTION POINTS';
-                        chkHtml += `
-                            <button type="button" class="btn-pass-all" onclick="PosApp.handleQuickPassAllChecklist(${primaryJobOrder.id})">
-                                <i class="fa-solid fa-check-double"></i> <span>${passAllTxt} (${passedChk}/${totalChk})</span>
-                            </button>
-                        `;
                         primaryJobChecklists.forEach(ci => {
                             const curStatus = ci.status || 'pending';
                             const isPassed = (curStatus === 'pass');
                             const isCaution = (curStatus === 'caution');
                             const isFailed = (curStatus === 'fail');
+                                            const inspectionRules = {
+                                                car_brake_pad_thickness: { standard: 'Minimum 3.0 mm', min: 0, max: 20, unit: 'mm' },
+                                                car_tire_tread_depth: { standard: 'Minimum 2.0 mm', min: 0, max: 15, unit: 'mm' },
+                                                bike_front_tire_depth: { standard: 'Minimum 2.0 mm', min: 0, max: 15, unit: 'mm' },
+                                                bike_rear_tire_depth: { standard: 'Minimum 2.0 mm', min: 0, max: 15, unit: 'mm' },
+                                                car_battery_voltage: { standard: 'Reference: 12.4–12.8 V', min: 0, max: 16, unit: 'V' },
+                                                bike_battery_voltage: { standard: 'Reference: 12.4–12.8 V', min: 0, max: 16, unit: 'V' },
+                                                bike_front_brake: { standard: 'Brakes engage smoothly; no excessive play.' },
+                                                bike_rear_brake: { standard: 'Brakes engage smoothly; no excessive play.' },
+                                                bike_chain_condition: { standard: 'Within vehicle specification; lubricated.' },
+                                                bike_oil_leak: { standard: 'No visible oil leaks.' },
+                                                car_fluid_leaks: { standard: 'No visible fluid leaks.' },
+                                                car_lights: { standard: 'All lights and indicators operational.' },
+                                                car_wipers: { standard: 'Wipers clear the windshield.' }
+                                            };
+                                            const inspectionRule = inspectionRules[ci.item_key] || { standard: 'Check against the vehicle manufacturer specification.' };
+                                            const needsMeasurement = Number.isFinite(inspectionRule.min) && Number.isFinite(inspectionRule.max);
                             const cardClass = isPassed ? 'is-passed' : (isFailed ? 'is-fail' : (isCaution ? 'is-warn' : ''));
 
                             chkHtml += `
@@ -13555,10 +13577,8 @@ class PosApp {
                                             ${this.escapeHtml(ci.item_name)}
                                             ${ci.is_mandatory ? '<span style="color: #ef4444; font-weight: 900;" title="Mandatory">*</span>' : ''}
                                         </div>
-                                        <div class="inspect-item-spec">
-                                            ${this.escapeHtml(ci.notes || (isKm ? 'ស្តង់ដារលក្ខណៈបច្ចេកទេស' : 'Standard Spec & Calibration'))}
-                                            ${ci.measurement_value ? ` &bull; <strong>${this.escapeHtml(ci.measurement_value)}</strong>` : ''}
-                                        </div>
+                                        <div class="inspect-item-spec">${this.escapeHtml(inspectionRule.standard)}</div>
+                                        ${needsMeasurement ? `<input type="number" min="${inspectionRule.min}" max="${inspectionRule.max}" step="0.01" inputmode="decimal" id="chkVal-${ci.id}" value="${this.escapeHtml(ci.measurement_value || '')}" placeholder="${inspectionRule.min}–${inspectionRule.max} ${inspectionRule.unit}" aria-label="Measured value for ${this.escapeHtml(ci.item_name)}">` : ''}
                                     </div>
                                     <div class="inspect-status-group">
                                         <button type="button" class="btn-chk-big ${isPassed ? 'active-pass' : ''}" onclick="PosApp.handleQuickSetChecklist(${ci.id}, 'pass', ${primaryJobOrder.id})">
@@ -13700,8 +13720,26 @@ class PosApp {
     }
 
     static async handleFinishTechTask(taskId) {
+        const task = this.currentTechData?.active_jobs
+            ?.flatMap(job => job.tasks || [])
+            .find(item => parseInt(item.id, 10) === parseInt(taskId, 10));
+        let actualOil = null;
+        let oilProductId = null;
+        if (task?.task_type === 'oil_change') {
+            const enteredOil = parseFloat(document.getElementById('oilVolInput')?.value || '');
+            if (!Number.isFinite(enteredOil) || enteredOil <= 0) {
+                this.showAppAlert('Enter the actual oil volume used before finishing this task.');
+                return;
+            }
+            oilProductId = parseInt(document.getElementById('oilProductSelect')?.value || '0', 10);
+            if (!oilProductId) {
+                this.showAppAlert('Select the engine oil product used for this service.');
+                return;
+            }
+            actualOil = enteredOil;
+        }
         try {
-            const res = await PosApi.finishTechTask(taskId);
+            const res = await PosApi.finishTechTask(taskId, actualOil, oilProductId);
             if (res && res.success) {
                 this.showToastNotice('Task completed in lane', 'success');
                 await this.renderMechanicScreen();
@@ -13714,18 +13752,36 @@ class PosApp {
     }
 
     static async handleQuickSetChecklist(itemId, status, orderId) {
-        const card = document.getElementById(`chkCard-${itemId}`);
         const valInput = document.getElementById(`chkVal-${itemId}`);
-        let measVal = valInput ? valInput.value.trim() : '';
-        if (!measVal && status === 'pass') {
-            measVal = '5.0 mm';
-            if (valInput) valInput.value = measVal;
+        const measVal = valInput ? valInput.value.trim() : '';
+        if (valInput && ['caution', 'fail'].includes(status) && !measVal) {
+            this.showAppAlert('Enter the measured value before saving this inspection result.');
+            return;
+        }
+        if (valInput && ['caution', 'fail'].includes(status) && measVal) {
+            const value = Number(measVal);
+            const min = Number(valInput.min);
+            const max = Number(valInput.max);
+            if (!Number.isFinite(value) || value < min || value > max) {
+                this.showAppAlert(`Enter a value from ${min} to ${max} ${valInput.placeholder.split(' ').pop()}.`);
+                return;
+            }
+        }
+        let notes = '';
+        if (status === 'caution' || status === 'fail') {
+            notes = (window.prompt(`Add a short note for this ${status === 'caution' ? 'Warn' : 'Fail'} finding:`) || '').trim();
+            if (!notes) {
+                this.showAppAlert('A short note is required for Warn and Fail findings.');
+                return;
+            }
+            if (notes.length > 255) {
+                this.showAppAlert('Keep the inspection note to 255 characters or fewer.');
+                return;
+            }
         }
 
-        const photoBase64 = this.checklistPhotos[itemId] || null;
-
         try {
-            const res = await PosApi.updateChecklistItem(itemId, status, measVal, photoBase64);
+            const res = await PosApi.updateChecklistItem(itemId, status, measVal, notes);
             if (res && res.success) {
                 this.showToastNotice(`Inspection item: ${status.toUpperCase()} (Saved)`, 'success');
                 await this.renderMechanicScreen();
@@ -13738,18 +13794,7 @@ class PosApp {
     }
 
     static async handleQuickPassAllChecklist(orderId) {
-        try {
-            const res = await PosApi.passAllInspection(orderId);
-            if (res && res.success) {
-                this.showToastNotice('All inspection items verified and passed!', 'success');
-                this.playChimeSound();
-                await this.renderMechanicScreen();
-            } else {
-                this.showAppAlert(res?.message || 'Failed to pass all inspection items');
-            }
-        } catch (e) {
-            this.showAppAlert(e.data?.message || e.message || 'Error updating inspection checklist');
-        }
+        this.showAppAlert('Bulk inspection approval is disabled. Record each result from the actual inspection.');
     }
 
     static async handleUpdateChecklistMeasurement(itemId, value, orderId) {
@@ -13757,7 +13802,7 @@ class PosApp {
         const activeBtn = card?.querySelector('.btn-chk-status.active-pass, .btn-chk-status.active-caution, .btn-chk-status.active-fail');
         const status = activeBtn ? activeBtn.textContent.trim().toLowerCase() : 'pass';
         try {
-            await PosApi.updateChecklistItem(itemId, status, (value || '').trim());
+            await PosApi.updateChecklistItem(itemId, status, (value || '').trim(), '');
             this.showToastNotice('Measurement saved', 'info');
         } catch (e) {
             console.warn('Measurement update error:', e);
@@ -13766,32 +13811,6 @@ class PosApp {
 
     static setChecklistStatus(itemId, status) {
         this.handleQuickSetChecklist(itemId, status, 0);
-    }
-
-    static handleChecklistPhotoCapture(event, itemId, orderId) {
-        const file = event.target.files?.[0];
-        if (!file) return;
-
-        const reader = new FileReader();
-        reader.onload = async (loadEvt) => {
-            const base64Data = loadEvt.target.result;
-            PosApp.checklistPhotos[itemId] = base64Data;
-            const previewBox = document.getElementById(`chkPhotoPreview-${itemId}`);
-            const previewImg = document.getElementById(`chkPhotoImg-${itemId}`);
-            if (previewImg) previewImg.src = base64Data;
-            if (previewBox) previewBox.style.display = 'inline-flex';
-
-            const valInput = document.getElementById(`chkVal-${itemId}`);
-            const measVal = valInput ? valInput.value.trim() : '5.0 mm';
-            try {
-                await PosApi.updateChecklistItem(itemId, 'pass', measVal, base64Data);
-                PosApp.showToastNotice('Photo captured and inspection saved!', 'success');
-                await PosApp.renderMechanicScreen();
-            } catch (e) {
-                PosApp.showToastNotice('Photo attached locally', 'info');
-            }
-        };
-        reader.readAsDataURL(file);
     }
 
     static async handleSaveChecklistItem(itemId) {
@@ -13805,11 +13824,21 @@ class PosApp {
         if (activeBtn) {
             status = activeBtn.textContent.toLowerCase();
         }
-
-        const photoBase64 = this.checklistPhotos[itemId] || null;
+        if (valInput && ['caution', 'fail'].includes(status) && !measVal) {
+            this.showAppAlert('Enter the measured value before saving this inspection result.');
+            return;
+        }
 
         try {
-            const res = await PosApi.updateChecklistItem(itemId, status, measVal, photoBase64);
+            let notes = '';
+            if (status === 'caution' || status === 'fail') {
+                notes = (window.prompt(`Add a short note for this ${status === 'caution' ? 'Warn' : 'Fail'} finding:`) || '').trim();
+                if (!notes) {
+                    this.showAppAlert('A short note is required for Warn and Fail findings.');
+                    return;
+                }
+            }
+            const res = await PosApi.updateChecklistItem(itemId, status, measVal, notes);
             if (res && res.success) {
                 this.showToastNotice('Checklist item saved successfully!', 'success');
                 await this.renderMechanicScreen();
@@ -13881,28 +13910,18 @@ class PosApp {
             await this.renderMechanicScreen();
             return;
         }
-        const checklists = jobData?.checklists || [];
-        const unpassed = checklists.filter(ci => ci.is_mandatory && ci.status !== 'pass');
-        if (unpassed.length > 0) {
-            const confirmPass = confirm(`Attention: ${unpassed.length} mandatory safety inspection item(s) are still pending.\n\nWould you like to auto-verify and Pass All items now to finish the job?`);
-            if (confirmPass) {
-                const passRes = await PosApi.passAllInspection(orderId);
-                if (!passRes || !passRes.success) {
-                    this.showAppAlert(passRes?.message || 'Could not complete inspection checklist');
-                    return;
-                }
-                this.showToastNotice('All inspection items passed!', 'success');
-                await this.renderMechanicScreen();
-            } else {
-                const card = document.getElementById(`chkCard-${unpassed[0].id}`);
-                if (card) {
-                    card.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                    card.style.outline = '2px solid #ef4444';
-                    setTimeout(() => { card.style.outline = 'none'; }, 2500);
-                }
-                return;
-            }
+        const pendingTasks = (jobData?.tasks || []).filter(task => task.status !== 'completed');
+        if (pendingTasks.length) {
+            const taskNames = pendingTasks.map(task => task.title || 'Technical task');
+            this.showAppAlert(`Finish the remaining task(s) before closing this job: ${taskNames.join(', ')}.`);
+            document.querySelector('.btn-stage-tile.is-active, .btn-stage-tile.is-pending')
+                ?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            return;
         }
+        const pendingParts = (jobData?.parts_requests || []).filter(request => request.status === 'pending');
+        if (pendingParts.length && !confirm(
+            `${pendingParts.length} parts request(s) are waiting for Stock Control approval. Finishing this job will leave them pending. Continue?`
+        )) return;
         this.openWasherFinishPrompt(0, orderId, plate, '', 0, 'technical');
     }
 

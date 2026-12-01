@@ -3812,7 +3812,8 @@ if ($action === 'get_today_orders') {
         SELECT o.*,
                (SELECT GROUP_CONCAT(CONCAT(oi.service_name, ' (x', oi.qty, ')') SEPARATOR ', ') FROM order_items oi WHERE oi.order_id = o.id) as item_names,
                (SELECT GROUP_CONCAT(u.full_name SEPARATOR ', ') FROM order_washers ow JOIN users u ON ow.washer_id = u.id WHERE ow.order_id = o.id) as washer_names,
-               (SELECT GROUP_CONCAT(u.full_name SEPARATOR ', ') FROM order_mechanics om JOIN users u ON om.mechanic_id = u.id WHERE om.order_id = o.id) as mechanic_names
+               (SELECT GROUP_CONCAT(u.full_name SEPARATOR ', ') FROM order_mechanics om JOIN users u ON om.mechanic_id = u.id WHERE om.order_id = o.id) as mechanic_names,
+               (SELECT GROUP_CONCAT(CONCAT(ic.item_name, ': ', ic.notes) SEPARATOR ' | ') FROM inspection_checklists ic WHERE ic.order_id = o.id AND ic.status IN ('caution', 'fail') AND TRIM(COALESCE(ic.notes, '')) <> '') as technician_recommendations
         FROM orders o
         WHERE (" . ($isToday ? "(DATE(o.created_at) = ? OR DATE(o.paid_at) = ? OR ((o.payment_status = 'unpaid' OR o.status IN ('waiting', 'washing')) AND o.status != 'cancelled'))" : "(DATE(o.created_at) = ? OR DATE(o.paid_at) = ?)") . ")
     ";
@@ -4411,6 +4412,9 @@ if ($action === 'get_order') {
     $itemsStmt = $pdo->prepare("SELECT * FROM order_items WHERE order_id = ?");
     $itemsStmt->execute([$id]);
     $ord['items'] = $itemsStmt->fetchAll(PDO::FETCH_ASSOC);
+    $recStmt = $pdo->prepare("SELECT item_name, status, notes, measurement_value FROM inspection_checklists WHERE order_id = ? AND status IN ('caution', 'fail') AND TRIM(COALESCE(notes, '')) <> '' ORDER BY id ASC");
+    $recStmt->execute([$id]);
+    $ord['technician_recommendations'] = $recStmt->fetchAll(PDO::FETCH_ASSOC);
 
     $wStmt = $pdo->prepare("SELECT u.id, u.full_name FROM order_washers ow JOIN users u ON ow.washer_id = u.id WHERE ow.order_id = ?");
     $wStmt->execute([$id]);
@@ -5636,7 +5640,7 @@ if ($action === 'washer_step' || $action === 'washer_handover_tech') {
 // 32. ACTION: get_technical_jobs
 // ========================================================
 if ($action === 'get_technical_jobs') {
-    $staffId = (int)($inputData['staff_id'] ?? $_GET['staff_id'] ?? $inputData['user_id'] ?? $_GET['user_id'] ?? 0);
+    $staffId = (int)($sessionUser['id'] ?? 0);
     $stfUser = BayManager::getRealStaffUser($pdo, $staffId);
 
     $allBays = BayManager::getAllBays($pdo);
@@ -5670,7 +5674,8 @@ if ($action === 'get_technical_jobs') {
             SELECT o.*, COALESCE(om.commission_usd, 0.00) as commission_usd,
                    COALESCE(o.repair_status, o.status) as current_job_status,
                    b.bay_name,
-                   (SELECT {$svcConcat} FROM order_items oi WHERE oi.order_id = o.id) as service_names
+                   (SELECT {$svcConcat} FROM order_items oi WHERE oi.order_id = o.id) as service_names,
+                   (SELECT SUM(COALESCE(sp.estimated_minutes, 30)) FROM order_items oi JOIN services s ON s.id = oi.service_id LEFT JOIN service_prices sp ON sp.service_id = s.id AND sp.vehicle_type = o.vehicle_type WHERE oi.order_id = o.id AND oi.item_type IN ('service', 'repair') AND s.category IN ('repair', 'maintenance', 'care')) as estimated_duration_minutes
             FROM orders o
             LEFT JOIN order_mechanics om ON o.id = om.order_id AND om.mechanic_id = ?
             LEFT JOIN bays b ON o.bay_id = b.id
@@ -5696,7 +5701,8 @@ if ($action === 'get_technical_jobs') {
             SELECT o.*, 0.00 as commission_usd,
                    COALESCE(o.repair_status, o.status) as current_job_status,
                    b.bay_name,
-                   (SELECT {$svcConcat} FROM order_items oi WHERE oi.order_id = o.id) as service_names
+                   (SELECT {$svcConcat} FROM order_items oi WHERE oi.order_id = o.id) as service_names,
+                   (SELECT SUM(COALESCE(sp.estimated_minutes, 30)) FROM order_items oi JOIN services s ON s.id = oi.service_id LEFT JOIN service_prices sp ON sp.service_id = s.id AND sp.vehicle_type = o.vehicle_type WHERE oi.order_id = o.id AND oi.item_type IN ('service', 'repair') AND s.category IN ('repair', 'maintenance', 'care')) as estimated_duration_minutes
             FROM orders o
             LEFT JOIN bays b ON o.bay_id = b.id
             WHERE (o.bay_id = 4 OR b.bay_type = 'oil_change' OR o.repair_status IN ('waiting_tech', 'working'))
@@ -5736,6 +5742,10 @@ if ($action === 'get_technical_jobs') {
         $pStmt->execute([$jId]);
         $partsRequests = $pStmt->fetchAll(PDO::FETCH_ASSOC);
 
+        $washStmt = $pdo->prepare("SELECT COUNT(*) FROM order_items oi LEFT JOIN services s ON s.id = oi.service_id WHERE oi.order_id = ? AND oi.item_type IN ('service', 'repair') AND (LOWER(COALESCE(s.category, '')) IN ('wash', 'washing', 'washing_services') OR LOWER(COALESCE(oi.service_name, '')) LIKE '%wash%')");
+        $washStmt->execute([$jId]);
+        $hasWashService = (int)$washStmt->fetchColumn() > 0;
+
         // Compute badge
         $hasWaitingParts = false;
         $hasPartsReceived = false;
@@ -5753,6 +5763,7 @@ if ($action === 'get_technical_jobs') {
 
         $activeJobDetails[] = [
             'order' => $job,
+            'has_wash_service' => $hasWashService,
             'tasks' => $tasks,
             'checklists' => $checklists,
             'parts_requests' => $partsRequests,
@@ -5761,8 +5772,21 @@ if ($action === 'get_technical_jobs') {
     }
 
     // Active products for parts request modal
-    $prodStmt = $pdo->query("SELECT id, name_en, name_km, category, price_usd, stock_qty FROM products WHERE is_active = 1 AND category IN ('spare_part', 'engine_oil', 'oil_filter', 'parts') ORDER BY name_en ASC");
+    $prodStmt = $pdo->query("SELECT id, name_en, name_km, category, unit, price_usd, stock_qty FROM products WHERE is_active = 1 AND category IN ('spare_part', 'engine_oil', 'oil_filter', 'parts') ORDER BY name_en ASC");
     $availParts = $prodStmt->fetchAll(PDO::FETCH_ASSOC);
+    $oilStmt = $pdo->query("SELECT id, name_en, name_km, category, unit, price_usd, stock_qty FROM products WHERE is_active = 1 AND LOWER(category) = 'engine_oil' ORDER BY name_en ASC");
+    $availableEngineOils = $oilStmt->fetchAll(PDO::FETCH_ASSOC);
+    foreach ($activeJobDetails as &$activeJob) {
+        $orderId = (int)($activeJob['order']['id'] ?? 0);
+        try {
+            $specStmt = $pdo->prepare("SELECT vs.oil_capacity_liters FROM orders o JOIN vehicles v ON v.id = o.vehicle_id JOIN vehicle_specs vs ON LOWER(v.make_model) LIKE CONCAT('%', LOWER(vs.model), '%') AND vs.is_active = 1 WHERE o.id = ? ORDER BY CHAR_LENGTH(vs.model) DESC LIMIT 1");
+            $specStmt->execute([$orderId]);
+            $activeJob['order']['oil_capacity_liters'] = $specStmt->fetchColumn() ?: null;
+        } catch (Throwable $e) {
+            $activeJob['order']['oil_capacity_liters'] = null;
+        }
+    }
+    unset($activeJob);
 
     // Today's commission for mechanic
     $todayEarn = 0.00;
@@ -5772,7 +5796,8 @@ if ($action === 'get_technical_jobs') {
     if ($stfUser) {
         $cStmt = $pdo->prepare("
             SELECT o.*, 0.00 as commission_usd,
-                   (SELECT {$svcConcat} FROM order_items oi WHERE oi.order_id = o.id) as service_names
+                   (SELECT {$svcConcat} FROM order_items oi WHERE oi.order_id = o.id) as service_names,
+                   (SELECT SUM(COALESCE(sp.estimated_minutes, 30)) FROM order_items oi JOIN services s ON s.id = oi.service_id LEFT JOIN service_prices sp ON sp.service_id = s.id AND sp.vehicle_type = o.vehicle_type WHERE oi.order_id = o.id AND oi.item_type IN ('service', 'repair') AND s.category IN ('repair', 'maintenance', 'care')) as estimated_duration_minutes
             FROM orders o
             JOIN order_mechanics om ON o.id = om.order_id
             WHERE om.mechanic_id = ? 
@@ -5794,6 +5819,7 @@ if ($action === 'get_technical_jobs') {
         'active_jobs' => $activeJobDetails,
         'completed_jobs' => $completedJobs,
         'available_parts' => $availParts,
+        'available_engine_oils' => $availableEngineOils,
         'today_commission' => $todayEarn,
         'synced_at' => date('Y-m-d H:i:s')
     ]);
@@ -5804,7 +5830,7 @@ if ($action === 'get_technical_jobs') {
 // 33. ACTION: receive_from_wash
 // ========================================================
 if ($action === 'receive_from_wash') {
-    $staffId = (int)($inputData['staff_id'] ?? $_POST['staff_id'] ?? $inputData['user_id'] ?? $_POST['user_id'] ?? 0);
+    $staffId = (int)($sessionUser['id'] ?? 0);
     $stfUser = BayManager::getRealStaffUser($pdo, $staffId);
 
     if (!$stfUser) {
@@ -5855,10 +5881,10 @@ if ($action === 'receive_from_wash') {
 // 34. ACTION: start_tech_task
 // ========================================================
 if ($action === 'start_tech_task') {
-    $staffId = (int)($inputData['staff_id'] ?? $_POST['staff_id'] ?? $inputData['user_id'] ?? $_POST['user_id'] ?? 0);
+    $staffId = (int)($sessionUser['id'] ?? 0);
     if ($staffId <= 0) {
         http_response_code(401);
-        echo json_encode(['success' => false, 'error' => 'STAFF_REQUIRED', 'message' => 'Staff ID is required']);
+        echo json_encode(['success' => false, 'error' => 'SESSION_REQUIRED', 'message' => 'A valid signed-in staff session is required']);
         exit;
     }
     $stfUser = BayManager::getRealStaffUser($pdo, $staffId);
@@ -5905,15 +5931,16 @@ if ($action === 'start_tech_task') {
 // 35. ACTION: finish_tech_task
 // ========================================================
 if ($action === 'finish_tech_task') {
-    $staffId = (int)($inputData['staff_id'] ?? $_POST['staff_id'] ?? $inputData['user_id'] ?? $_POST['user_id'] ?? 0);
+    $staffId = (int)($sessionUser['id'] ?? 0);
     if ($staffId <= 0) {
         http_response_code(401);
-        echo json_encode(['success' => false, 'error' => 'STAFF_REQUIRED', 'message' => 'Staff ID is required']);
+        echo json_encode(['success' => false, 'error' => 'SESSION_REQUIRED', 'message' => 'A valid signed-in staff session is required']);
         exit;
     }
     $stfUser = BayManager::getRealStaffUser($pdo, $staffId);
     $taskId = (int)($inputData['task_id'] ?? $_POST['task_id'] ?? 0);
     $actualOil = isset($inputData['actual_oil_used']) ? (float)$inputData['actual_oil_used'] : (isset($_POST['actual_oil_used']) ? (float)$_POST['actual_oil_used'] : null);
+    $oilProductId = (int)($inputData['oil_product_id'] ?? $_POST['oil_product_id'] ?? 0);
 
     if (!$stfUser) {
         http_response_code(401);
@@ -5927,7 +5954,7 @@ if ($action === 'finish_tech_task') {
     }
 
     try {
-        $res = TechnicalManager::finishTask($pdo, $taskId, $stfUser['id'], $stfUser['full_name'], $actualOil);
+        $res = TechnicalManager::finishTask($pdo, $taskId, $stfUser['id'], $stfUser['full_name'], $actualOil, $oilProductId);
         echo json_encode($res);
     } catch (Throwable $e) {
         http_response_code(400);
@@ -5940,10 +5967,10 @@ if ($action === 'finish_tech_task') {
 // 36. ACTION: update_checklist_item
 // ========================================================
 if ($action === 'update_checklist_item') {
-    $staffId = (int)($inputData['staff_id'] ?? $_POST['staff_id'] ?? $inputData['user_id'] ?? $_POST['user_id'] ?? 0);
+    $staffId = (int)($sessionUser['id'] ?? 0);
     if ($staffId <= 0) {
         http_response_code(401);
-        echo json_encode(['success' => false, 'error' => 'STAFF_REQUIRED', 'message' => 'Staff ID is required']);
+        echo json_encode(['success' => false, 'error' => 'SESSION_REQUIRED', 'message' => 'A valid signed-in staff session is required']);
         exit;
     }
     $stfUser = BayManager::getRealStaffUser($pdo, $staffId);
@@ -5951,19 +5978,6 @@ if ($action === 'update_checklist_item') {
     $chkStatus = trim($inputData['status'] ?? $_POST['status'] ?? 'pass');
     $measVal = trim($inputData['measurement_value'] ?? $_POST['measurement_value'] ?? '');
     $notes = trim($inputData['notes'] ?? $_POST['notes'] ?? '');
-    $photoUrl = trim($inputData['photo_url'] ?? $_POST['photo_url'] ?? '');
-
-    // Handle base64 photo
-    $photoBase64 = $inputData['photo_base64'] ?? $_POST['photo_base64'] ?? null;
-    if (!empty($photoBase64)) {
-        $photoFile = getSlipFileFromInput($photoBase64);
-        if ($photoFile) {
-            $upRes = ImageStorage::processUpload($photoFile, 'inspections', 'insp');
-            if ($upRes['success']) {
-                $photoUrl = $upRes['image_path'];
-            }
-        }
-    }
 
     if (!$stfUser) {
         http_response_code(401);
@@ -5978,7 +5992,7 @@ if ($action === 'update_checklist_item') {
 
     try {
         $res = TechnicalManager::updateChecklistItem(
-            $pdo, $itemId, $chkStatus, $measVal, $photoUrl ?: null, $notes, $stfUser['id'], $stfUser['full_name']
+            $pdo, $itemId, $chkStatus, $measVal, $notes, $stfUser['id'], $stfUser['full_name']
         );
         echo json_encode($res);
     } catch (Throwable $e) {
@@ -5992,13 +6006,12 @@ if ($action === 'update_checklist_item') {
 // 36b. ACTION: pass_all_inspection
 // ========================================================
 if ($action === 'pass_all_inspection') {
-    $staffId = (int)($inputData['staff_id'] ?? $_POST['staff_id'] ?? $inputData['user_id'] ?? $_POST['user_id'] ?? 0);
-    if ($staffId <= 0) {
-        $staffId = (int)($sessionUser['id'] ?? 0);
-    }
+    $staffId = (int)($sessionUser['id'] ?? 0);
     $stfUser = BayManager::getRealStaffUser($pdo, $staffId);
     if (!$stfUser) {
-        $stfUser = $sessionUser;
+        http_response_code(401);
+        echo json_encode(['success' => false, 'error' => 'SESSION_INVALID', 'message' => 'A valid signed-in staff session is required']);
+        exit;
     }
     $orderId = (int)($inputData['order_id'] ?? $_POST['order_id'] ?? 0);
 
@@ -6021,10 +6034,10 @@ if ($action === 'pass_all_inspection') {
 }
 // ========================================================
 if ($action === 'request_parts') {
-    $staffId = (int)($inputData['staff_id'] ?? $_POST['staff_id'] ?? $inputData['user_id'] ?? $_POST['user_id'] ?? 0);
+    $staffId = (int)($sessionUser['id'] ?? 0);
     if ($staffId <= 0) {
         http_response_code(401);
-        echo json_encode(['success' => false, 'error' => 'STAFF_REQUIRED', 'message' => 'Staff ID is required']);
+        echo json_encode(['success' => false, 'error' => 'SESSION_REQUIRED', 'message' => 'A valid signed-in staff session is required']);
         exit;
     }
     $stfUser = BayManager::getRealStaffUser($pdo, $staffId);
@@ -6072,10 +6085,10 @@ if ($action === 'request_parts') {
 // 38. ACTION: finish_tech_job
 // ========================================================
 if ($action === 'finish_tech_job') {
-    $staffId = (int)($inputData['staff_id'] ?? $_POST['staff_id'] ?? $inputData['user_id'] ?? $_POST['user_id'] ?? 0);
+    $staffId = (int)($sessionUser['id'] ?? 0);
     if ($staffId <= 0) {
         http_response_code(401);
-        echo json_encode(['success' => false, 'error' => 'STAFF_REQUIRED', 'message' => 'Staff ID is required']);
+        echo json_encode(['success' => false, 'error' => 'SESSION_REQUIRED', 'message' => 'A valid signed-in staff session is required']);
         exit;
     }
     $stfUser = BayManager::getRealStaffUser($pdo, $staffId);

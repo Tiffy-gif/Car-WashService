@@ -16,6 +16,9 @@ $pdo = Database::getInstance();
 BayManager::ensureTables($pdo);
 
 $currentRole = Auth::getRole();
+$actorId = (int)(Auth::getUserId() ?? 0);
+$actorName = trim((string)(Auth::getFullName() ?? Auth::getUsername() ?? 'Technician'));
+$actorName = $actorName !== '' ? $actorName : 'Technician';
 $mechanicId = Auth::getUserId();
 
 // If owner or manager is inspecting mechanic view, allow switching mechanic
@@ -49,9 +52,9 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST' && !isset($csrfError)) {
             $message = 'Please select a valid bay and car.';
             $messageType = 'danger';
         } else {
-            $res = BayManager::assignCarToBay($pdo, $bayId, $orderId, (int)$mechanic['id'], $mechanic['full_name'] ?? 'Mechanic', 'mechanic');
+            $res = BayManager::assignCarToBay($pdo, $bayId, $orderId, $actorId, $actorName, 'mechanic');
             if (!empty($res['success'])) {
-                TechnicalManager::ensureJobOrder($pdo, $orderId, (int)$mechanic['id'], $mechanic['full_name'] ?? 'Mechanic');
+                TechnicalManager::ensureJobOrder($pdo, $orderId, $actorId, $actorName);
                 $message = $res['message'];
                 $messageType = 'success';
             } else {
@@ -66,7 +69,7 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST' && !isset($csrfError)) {
     elseif ($action === 'start_task') {
         $taskId = (int)($_POST['task_id'] ?? 0);
         try {
-            $res = TechnicalManager::startTask($pdo, $taskId, (int)$mechanic['id'], $mechanic['full_name'] ?? 'Mechanic');
+            $res = TechnicalManager::startTask($pdo, $taskId, $actorId, $actorName);
             $message = $res['message'];
             $messageType = 'success';
         } catch (Throwable $e) {
@@ -79,21 +82,9 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST' && !isset($csrfError)) {
     elseif ($action === 'finish_task') {
         $taskId = (int)($_POST['task_id'] ?? 0);
         $actualOil = !empty($_POST['actual_oil_used']) ? (float)$_POST['actual_oil_used'] : null;
+        $oilProductId = !empty($_POST['oil_product_id']) ? (int)$_POST['oil_product_id'] : null;
         try {
-            $res = TechnicalManager::finishTask($pdo, $taskId, (int)$mechanic['id'], $mechanic['full_name'] ?? 'Mechanic', $actualOil);
-            $message = $res['message'];
-            $messageType = 'success';
-        } catch (Throwable $e) {
-            $message = $e->getMessage();
-            $messageType = 'danger';
-        }
-    }
-
-    // 5. Adjust Oil Amount
-    elseif ($action === 'adjust_oil') {
-        $actualOil = (float)($_POST['actual_oil_used'] ?? 0.0);
-        try {
-            $res = TechnicalManager::adjustOilUsage($pdo, $orderId, $actualOil, (int)$mechanic['id'], $mechanic['full_name'] ?? 'Mechanic');
+            $res = TechnicalManager::finishTask($pdo, $taskId, $actorId, $actorName, $actualOil, $oilProductId);
             $message = $res['message'];
             $messageType = 'success';
         } catch (Throwable $e) {
@@ -108,39 +99,21 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST' && !isset($csrfError)) {
         $chkStatus = $_POST['status'] ?? 'pass';
         $measVal = trim($_POST['measurement_value'] ?? '');
         $chkNotes = trim($_POST['notes'] ?? '');
-        $photoPath = null;
-
-        // Handle photo upload
-        if (isset($_FILES['photo']) && ($_FILES['photo']['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_NO_FILE) {
-            $uploadRes = ImageStorage::processUpload($_FILES['photo'], 'inspections', 'insp');
-            if ($uploadRes['success']) {
-                $photoPath = $uploadRes['image_path'];
-            } else {
-                $message = "Photo upload error: " . $uploadRes['error'];
-                $messageType = 'danger';
-            }
-        } elseif (!empty($_POST['photo_url'])) {
-            $photoPath = trim($_POST['photo_url']);
-        }
-
-        if ($messageType !== 'danger') {
-            try {
-                $res = TechnicalManager::updateChecklistItem(
-                    $pdo,
-                    $itemId,
-                    $chkStatus,
-                    $measVal,
-                    $photoPath,
-                    $chkNotes,
-                    (int)$mechanic['id'],
-                    $mechanic['full_name'] ?? 'Mechanic'
-                );
-                $message = $res['message'];
-                $messageType = 'success';
-            } catch (Throwable $e) {
-                $message = $e->getMessage();
-                $messageType = 'danger';
-            }
+        try {
+            $res = TechnicalManager::updateChecklistItem(
+                $pdo,
+                $itemId,
+                $chkStatus,
+                $measVal,
+                $chkNotes,
+                $actorId,
+                $actorName
+            );
+            $message = $res['message'];
+            $messageType = 'success';
+        } catch (Throwable $e) {
+            $message = $e->getMessage();
+            $messageType = 'danger';
         }
     }
 
@@ -156,8 +129,8 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST' && !isset($csrfError)) {
                 $orderId,
                 $productId,
                 $qty,
-                (int)$mechanic['id'],
-                $mechanic['full_name'] ?? 'Mechanic',
+                $actorId,
+                $actorName,
                 $taskId,
                 $reqNotes
             );
@@ -173,7 +146,7 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST' && !isset($csrfError)) {
     elseif ($action === 'finish_car' || ($action === 'update_status' && ($_POST['new_status'] ?? '') === 'finished')) {
         $tookLonger = isset($_POST['took_longer']) ? (int)$_POST['took_longer'] : null;
         try {
-            $res = TechnicalManager::finishJobOrder($pdo, $orderId, (int)$mechanic['id'], $mechanic['full_name'] ?? 'Mechanic', 'technical', $tookLonger);
+            $res = TechnicalManager::finishJobOrder($pdo, $orderId, $actorId, $actorName, 'technical', $tookLonger);
             $message = $res['message'];
             $messageType = 'success';
         } catch (Throwable $e) {
@@ -185,7 +158,7 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST' && !isset($csrfError)) {
     // 8b. Start Technical Job Order
     elseif ($action === 'update_status' && ($_POST['new_status'] ?? '') === 'working') {
         try {
-            OrderGate::assertReceiptPrinted($pdo, $orderId, $_POST['manager_pin'] ?? null, $_POST['override_reason'] ?? null, null, (int)$mechanic['id'], $mechanic['full_name'] ?? 'Mechanic', 'mechanic');
+            OrderGate::assertReceiptPrinted($pdo, $orderId, $_POST['manager_pin'] ?? null, $_POST['override_reason'] ?? null, null, $actorId, $actorName, 'mechanic');
             $pdo->prepare("UPDATE orders SET repair_status = 'working', started_at = COALESCE(started_at, CURRENT_TIMESTAMP) WHERE id = ?")
                 ->execute([$orderId]);
             $message = "Technical Job Order started.";
@@ -201,6 +174,7 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST' && !isset($csrfError)) {
         $noteText = trim($_POST['repair_notes'] ?? '');
         $pdo->prepare("UPDATE orders SET repair_notes = ? WHERE id = ?")->execute([$noteText, $orderId]);
         $pdo->prepare("UPDATE vehicle_repair_history SET repair_notes = ? WHERE order_id = ?")->execute([$noteText, $orderId]);
+        AuditLogger::log('TECHNICIAN_NOTE_SAVED', "Technician {$actorName} updated technical notes for Order #{$orderId}.", 'order', (string)$orderId, $actorId, $actorName, 'technical');
         $message = "Mechanic repair note saved successfully!";
         $messageType = 'success';
     }
@@ -235,7 +209,8 @@ $partsRequestsByOrder = [];
 
 foreach ($jobs as $job) {
     $jId = (int)$job['id'];
-    TechnicalManager::ensureJobOrder($pdo, $jId, (int)$mechanic['id'], $mechanic['full_name'] ?? 'Mechanic');
+    // Prepare any legacy task rows for display without attributing them to a viewed profile.
+    TechnicalManager::ensureJobOrder($pdo, $jId);
 
     // Fetch tasks
     $tStmt = $pdo->prepare("SELECT * FROM order_tasks WHERE order_id = ? ORDER BY sequence ASC, id ASC");
@@ -266,7 +241,7 @@ if (!empty($orderIds)) {
 }
 
 // All active products for Parts Request modal
-$allProducts = $pdo->query("SELECT id, name_en, stock_qty, price_usd, unit FROM products WHERE is_active = 1 ORDER BY name_en ASC")->fetchAll(PDO::FETCH_ASSOC);
+$allProducts = $pdo->query("SELECT id, name_en, category, stock_qty, price_usd, unit FROM products WHERE is_active = 1 ORDER BY name_en ASC")->fetchAll(PDO::FETCH_ASSOC);
 
 // Technical jobs completed today
 $earnStmt = $pdo->query("
@@ -286,6 +261,12 @@ foreach ($allBays as $b) {
         $oilBay = $b;
         break;
     }
+}
+$oilBayHasPendingParts = false;
+if ($oilBay && !empty($oilBay['current_order_id'])) {
+    $oilPendingStmt = $pdo->prepare("SELECT COUNT(*) FROM parts_requests WHERE order_id = ? AND status = 'pending'");
+    $oilPendingStmt->execute([(int)$oilBay['current_order_id']]);
+    $oilBayHasPendingParts = (int)$oilPendingStmt->fetchColumn() > 0;
 }
 $queues = BayManager::getQueues($pdo);
 $techQueue = $queues['technical_queue'];
@@ -381,7 +362,7 @@ include dirname(__DIR__) . '/layouts/header.php';
                 <button type="button" 
                         class="btn btn-primary btn-sm" 
                         style="width: 100%; background: var(--success); border-color: var(--success); font-weight: 700;"
-                        onclick="openMechFinishModal(<?= (int)$oilBay['id'] ?>, <?= $oilCar['order_id'] ?>, '<?= htmlspecialchars($oilCar['plate_number'], ENT_QUOTES) ?>')">
+                        onclick="openMechFinishModal(<?= (int)$oilBay['id'] ?>, <?= $oilCar['order_id'] ?>, '<?= htmlspecialchars($oilCar['plate_number'], ENT_QUOTES) ?>', <?= $oilBayHasPendingParts ? 'true' : 'false' ?>)">
                     <i class="fa-solid fa-check mr-1"></i> Finish Technical Job Order
                 </button>
             <?php endif; ?>
@@ -488,6 +469,19 @@ include dirname(__DIR__) . '/layouts/header.php';
         <div style="display: flex; flex-direction: column; gap: 24px;">
             <?php foreach ($jobs as $job): 
                 $jId = (int)$job['id'];
+                $vehicleOilCapacity = null;
+                if (!empty($job['vehicle_id'])) {
+                    try {
+                        $capacityStmt = $pdo->prepare("SELECT vs.oil_capacity_liters FROM vehicles v JOIN vehicle_specs vs ON vs.is_active = 1 AND v.make_model IS NOT NULL AND LOWER(v.make_model) LIKE CONCAT('%', LOWER(vs.model), '%') WHERE v.id = ? ORDER BY CHAR_LENGTH(vs.model) DESC LIMIT 1");
+                        $capacityStmt->execute([(int)$job['vehicle_id']]);
+                        $capacity = $capacityStmt->fetchColumn();
+                        if ($capacity !== false && is_numeric($capacity) && (float)$capacity > 0) {
+                            $vehicleOilCapacity = (float)$capacity;
+                        }
+                    } catch (Throwable $e) {
+                        // If no vehicle reference is available, require the technician to enter the actual quantity.
+                    }
+                }
                 $status = $job['current_job_status'];
                 $orderTasks = $tasksByOrder[$jId] ?? [];
                 $checklists = $checklistsByOrder[$jId] ?? [];
@@ -532,7 +526,8 @@ include dirname(__DIR__) . '/layouts/header.php';
                 foreach ($checklists as $c) {
                     if ($c['is_mandatory']) {
                         $mandTotal++;
-                        if ($c['status'] === 'pass' && !empty($c['photo_url'])) {
+                        $hasRequiredNote = !in_array($c['status'], ['caution', 'fail'], true) || trim((string)($c['notes'] ?? '')) !== '';
+                        if ($c['status'] !== 'pending' && $hasRequiredNote) {
                             $mandPassed++;
                         }
                     }
@@ -636,8 +631,8 @@ include dirname(__DIR__) . '/layouts/header.php';
                                 <?php foreach ($lane1Tasks as $t): 
                                     $tStatus = $t['status'];
                                     $isOil = ($t['task_type'] === 'oil_change');
-                                    $resOil = (float)($t['reserved_oil_liters'] ?? 4.0);
-                                    $actOil = (float)($t['actual_oil_used'] ?? $resOil);
+                                    $actOil = $t['actual_oil_used'] !== null ? (float)$t['actual_oil_used'] : null;
+                                    $initialOil = $actOil ?? $vehicleOilCapacity;
                                 ?>
                                     <div style="background: #fff; border: 1px solid #e2e8f0; border-radius: 6px; padding: 12px;">
                                         <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
@@ -653,37 +648,6 @@ include dirname(__DIR__) . '/layouts/header.php';
                                                 <?= ucfirst(str_replace('_', ' ', $tStatus)) ?>
                                             </span>
                                         </div>
-
-                                        <!-- Oil Usage & Adjustment Controls -->
-                                        <?php if ($isOil): ?>
-                                            <div style="background: #fffbeb; border: 1px dashed #fde68a; border-radius: 4px; padding: 8px 10px; margin-bottom: 10px; font-size: 12px;">
-                                                <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px;">
-                                                    <span class="text-muted">Reserved Capacity:</span>
-                                                    <strong><?= number_format($resOil, 2) ?> Liters</strong>
-                                                </div>
-
-                                                <form action="" method="POST" style="display: flex; justify-content: space-between; align-items: center; gap: 8px; margin: 0;">
-                                                    <?= csrf_field() ?>
-                                                    <input type="hidden" name="action" value="adjust_oil">
-                                                    <input type="hidden" name="order_id" value="<?= $jId ?>">
-                                                    <label class="text-muted" style="margin: 0; font-size: 11px;">Actual Oil Used:</label>
-                                                    <div style="display: flex; align-items: center; gap: 4px;">
-                                                        <input type="number" step="0.1" min="0.5" max="30" name="actual_oil_used" value="<?= number_format($actOil, 1) ?>" class="form-input" style="width: 70px; padding: 2px 6px; font-size: 12px; height: 28px; text-align: center;" <?= ($tStatus === 'completed') ? 'disabled' : '' ?>>
-                                                        <span class="text-xs">L</span>
-                                                        <?php if ($tStatus !== 'completed'): ?>
-                                                            <button type="submit" class="btn btn-secondary btn-sm" style="font-size: 10px; padding: 2px 8px; height: 28px;" title="Adjust stock deduction to match actual oil used">
-                                                                Update
-                                                            </button>
-                                                        <?php endif; ?>
-                                                    </div>
-                                                </form>
-                                                <?php if ($actOil > $resOil): ?>
-                                                    <div class="text-xs" style="color: #ea580c; margin-top: 4px; font-weight: 600;">
-                                                        <i class="fa-solid fa-arrow-up-right-dots mr-1"></i> Extra <?= number_format($actOil - $resOil, 1) ?>L deducted from inventory ledger.
-                                                    </div>
-                                                <?php endif; ?>
-                                            </div>
-                                        <?php endif; ?>
 
                                         <!-- Task Actions -->
                                         <div style="display: flex; justify-content: flex-end; gap: 6px;">
@@ -702,7 +666,16 @@ include dirname(__DIR__) . '/layouts/header.php';
                                                     <input type="hidden" name="action" value="finish_task">
                                                     <input type="hidden" name="task_id" value="<?= $t['id'] ?>">
                                                     <?php if ($isOil): ?>
-                                                        <input type="hidden" name="actual_oil_used" value="<?= $actOil ?>">
+                                                        <label class="text-xs" for="actualOil-<?= (int)$t['id'] ?>">Actual oil used (L)</label>
+                                                        <input id="actualOil-<?= (int)$t['id'] ?>" type="number" step="0.1" min="0.1" name="actual_oil_used" value="<?= $initialOil !== null ? htmlspecialchars((string)$initialOil) : '' ?>" required>
+                                                        <?php if ($vehicleOilCapacity !== null): ?><small class="text-muted">Vehicle reference: <?= htmlspecialchars((string)$vehicleOilCapacity) ?> L. Confirm the actual amount used.</small><?php endif; ?>
+                                                        <label class="text-xs" for="oilProduct-<?= (int)$t['id'] ?>">Oil product</label>
+                                                        <select id="oilProduct-<?= (int)$t['id'] ?>" name="oil_product_id" required>
+                                                            <option value="">Select engine oil</option>
+                                                            <?php foreach ($allProducts as $oilProduct): if (($oilProduct['category'] ?? '') !== 'engine_oil') continue; ?>
+                                                                <option value="<?= (int)$oilProduct['id'] ?>"><?= htmlspecialchars($oilProduct['name_en']) ?> (<?= (int)$oilProduct['stock_qty'] ?> <?= htmlspecialchars($oilProduct['unit'] ?? 'units') ?>)</option>
+                                                            <?php endforeach; ?>
+                                                        </select>
                                                     <?php endif; ?>
                                                     <button type="submit" class="btn btn-success btn-sm" style="font-size: 11.5px; padding: 3px 10px;">
                                                         <i class="fa-solid fa-check mr-1"></i> Finish Task
@@ -732,30 +705,35 @@ include dirname(__DIR__) . '/layouts/header.php';
                                 <strong style="font-size: 13.5px; color: #0369a1;">LANE 2: Guided Safety Inspection</strong>
                             </div>
                             <span class="badge <?= $allMandatoryPassed ? 'badge-success' : 'badge-amber' ?>" style="font-size: 10px;">
-                                <?= $mandPassed ?>/<?= $mandTotal ?> Mandatory Passed
+                                <?= $mandPassed ?>/<?= $mandTotal ?> Mandatory Checked
                             </span>
                         </div>
 
                         <!-- Checklist Items Table -->
                         <div style="display: flex; flex-direction: column; gap: 8px;">
-                            <?php foreach ($checklists as $chk): 
+                            <?php $inspectionStandards = [
+                                'car_brake_pad_thickness' => ['text' => 'Minimum 3.0 mm'],
+                                'car_tire_tread_depth' => ['text' => 'Minimum 2.0 mm'],
+                                'bike_front_tire_depth' => ['text' => 'Minimum 2.0 mm'],
+                                'bike_rear_tire_depth' => ['text' => 'Minimum 2.0 mm'],
+                                'car_battery_voltage' => ['text' => 'Reference: 12.4–12.8 V'],
+                                'bike_battery_voltage' => ['text' => 'Reference: 12.4–12.8 V'],
+                                'bike_front_brake' => ['text' => 'Brakes engage smoothly; no excessive play.'],
+                                'bike_rear_brake' => ['text' => 'Brakes engage smoothly; no excessive play.'],
+                                'bike_chain_condition' => ['text' => 'Within vehicle specification; lubricated.'],
+                                'bike_oil_leak' => ['text' => 'No visible oil leaks.'],
+                                'car_fluid_leaks' => ['text' => 'No visible fluid leaks.'],
+                                'car_lights' => ['text' => 'All lights and indicators operational.'],
+                                'car_wipers' => ['text' => 'Wipers clear the windshield.'],
+                            ]; ?>
+                            <?php foreach ($checklists as $chk):
+                                $inspectionRule = $inspectionStandards[$chk['item_key'] ?? ''] ?? ['text' => 'Check against the vehicle manufacturer specification.'];
                                 $isPass = ($chk['status'] === 'pass');
                                 $isFail = ($chk['status'] === 'fail');
-                                $hasPhoto = !empty($chk['photo_url']);
+                                $isWarn = ($chk['status'] === 'caution');
                             ?>
-                                <div style="background: #fff; border: 1px solid <?= $isPass && $hasPhoto ? '#bbf7d0' : ($isFail ? '#fecaca' : '#cbd5e1') ?>; border-radius: 6px; padding: 10px; display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap;">
+                                <div style="background: #fff; border: 1px solid <?= $isPass ? '#bbf7d0' : (($isFail || $isWarn) ? '#fecaca' : '#cbd5e1') ?>; border-radius: 6px; padding: 10px; display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap;">
                                     <div style="display: flex; align-items: center; gap: 10px;">
-                                        <!-- Photo Thumbnail -->
-                                        <div style="width: 44px; height: 44px; border-radius: 4px; border: 1px solid var(--border); overflow: hidden; background: #f1f5f9; display: flex; align-items: center; justify-content: center; flex-shrink: 0;">
-                                            <?php if ($hasPhoto): ?>
-                                                <a href="<?= APP_URL ?>/<?= htmlspecialchars($chk['photo_url']) ?>" target="_blank" title="View Inspection Photo">
-                                                    <img src="<?= APP_URL ?>/<?= htmlspecialchars($chk['photo_url']) ?>" style="width: 100%; height: 100%; object-fit: cover;">
-                                                </a>
-                                            <?php else: ?>
-                                                <i class="fa-solid fa-camera text-muted" style="font-size: 14px;" title="No photo uploaded yet"></i>
-                                            <?php endif; ?>
-                                        </div>
-
                                         <div>
                                             <div style="font-size: 13px; font-weight: 700; color: var(--text-main);">
                                                 <?= htmlspecialchars($chk['item_name']) ?>
@@ -764,7 +742,7 @@ include dirname(__DIR__) . '/layouts/header.php';
                                                 <?php endif; ?>
                                             </div>
                                             <div class="text-xs text-muted">
-                                                Val: <strong><?= htmlspecialchars($chk['measurement_value'] ?: '-') ?></strong>
+                                                <?= htmlspecialchars($inspectionRule['text']) ?>
                                                 <?php if (!empty($chk['checked_by_name'])): ?>
                                                     • Checked by <?= htmlspecialchars($chk['checked_by_name']) ?>
                                                 <?php endif; ?>
@@ -781,8 +759,8 @@ include dirname(__DIR__) . '/layouts/header.php';
                                             <button type="button" 
                                                     class="btn btn-secondary btn-sm" 
                                                     style="font-size: 11px; padding: 2px 8px; height: 26px;"
-                                                    onclick="openChecklistModal(<?= $chk['id'] ?>, '<?= htmlspecialchars($chk['item_name'], ENT_QUOTES) ?>', '<?= $chk['status'] ?>', '<?= htmlspecialchars($chk['measurement_value'] ?? '', ENT_QUOTES) ?>', '<?= htmlspecialchars($chk['notes'] ?? '', ENT_QUOTES) ?>', '<?= htmlspecialchars($chk['photo_url'] ?? '', ENT_QUOTES) ?>')">
-                                                <i class="fa-solid fa-camera mr-1"></i> Inspect
+                                                    onclick="openChecklistModal(<?= $chk['id'] ?>, '<?= htmlspecialchars($chk['item_name'], ENT_QUOTES) ?>', '<?= $chk['status'] ?>', '<?= htmlspecialchars($chk['measurement_value'] ?? '', ENT_QUOTES) ?>', '<?= htmlspecialchars($chk['notes'] ?? '', ENT_QUOTES) ?>', '<?= htmlspecialchars($chk['item_key'] ?? '', ENT_QUOTES) ?>')">
+                                                <i class="fa-solid fa-clipboard-check mr-1"></i> Inspect
                                             </button>
                                         <?php endif; ?>
                                     </div>
@@ -832,7 +810,7 @@ include dirname(__DIR__) . '/layouts/header.php';
                             <button type="button" 
                                     class="btn btn-sm" 
                                     style="background: #16a34a; color: #fff; font-weight: 700;"
-                                    onclick="openMechFinishModal(0, <?= $jId ?>, '<?= htmlspecialchars($job['plate_number'], ENT_QUOTES) ?>')">
+                                    onclick="openMechFinishModal(0, <?= $jId ?>, '<?= htmlspecialchars($job['plate_number'], ENT_QUOTES) ?>', <?= $hasPendingParts ? 'true' : 'false' ?>)">
                                 <i class="fa-solid fa-circle-check mr-1"></i> Finish Job Order
                             </button>
                         <?php elseif ($status === 'finished'): ?>
@@ -919,37 +897,30 @@ include dirname(__DIR__) . '/layouts/header.php';
             <button type="button" onclick="closeChecklistModal()" style="background: none; border: none; font-size: 20px; cursor: pointer; color: var(--text-muted);">&times;</button>
         </div>
 
-        <form action="" method="POST" enctype="multipart/form-data">
+        <form action="" method="POST" onsubmit="return validateChecklistModal()">
             <?= csrf_field() ?>
             <input type="hidden" name="action" value="update_checklist_item">
             <input type="hidden" name="item_id" id="chkModalItemId" value="">
-            <input type="hidden" name="photo_url" id="chkModalExistingPhoto" value="">
 
             <div style="margin-bottom: 14px;">
                 <label class="form-label" style="font-weight: 700;">Inspection Status <span style="color: var(--danger);">*</span></label>
                 <select name="status" id="chkModalStatus" class="form-select" required style="width: 100%;">
                     <option value="pass">PASS (Meets Safety Specs)</option>
+                    <option value="caution">WARN (Recommendation)</option>
                     <option value="fail">FAIL (Defective / Requires Service)</option>
                     <option value="pending">PENDING (Not inspected yet)</option>
                 </select>
             </div>
 
-            <div style="margin-bottom: 14px;">
-                <label class="form-label" style="font-weight: 700;">Measurement / Observation Value</label>
-                <input type="text" name="measurement_value" id="chkModalMeasurement" class="form-input" placeholder="e.g. 5.5mm, 12.6V, No leaks" style="width: 100%;">
-                <div class="text-xs text-muted" style="margin-top: 3px;">Enter exact numeric reading or condition (e.g. brake pad mm, tire tread depth).</div>
+            <div id="chkModalMeasurementWrap" style="margin-bottom: 14px; display: none;">
+                <label class="form-label" style="font-weight: 700;">Measured value</label>
+                <input type="number" step="0.01" inputmode="decimal" name="measurement_value" id="chkModalMeasurement" class="form-input" placeholder="Enter measured value" style="width: 100%;">
+                <div class="text-xs text-muted" id="chkModalMeasurementHint" style="margin-top: 3px;">Enter a number for items measured in mm or volts.</div>
             </div>
 
-            <div style="margin-bottom: 14px;">
-                <label class="form-label" style="font-weight: 700;">Inspection Photo <span style="color: var(--danger);">* (Mandatory for finish)</span></label>
-                <input type="file" name="photo" accept="image/*" capture="environment" class="form-input" style="width: 100%; padding: 6px;">
-                <div class="text-xs text-muted" style="margin-top: 3px;">Upload or capture clear photo of the inspected component.</div>
-                <div id="chkModalPhotoPreview" style="margin-top: 6px; font-size: 11px; color: var(--success);"></div>
-            </div>
-
-            <div style="margin-bottom: 18px;">
-                <label class="form-label">Technician Notes</label>
-                <textarea name="notes" id="chkModalNotes" class="form-textarea" rows="2" placeholder="e.g. Outer pad worn evenly; rotors smooth."></textarea>
+            <div id="chkModalNotesWrap" style="margin-bottom: 18px; display: none;">
+                <label class="form-label">Finding note <span style="color: var(--danger);">*</span></label>
+                <textarea name="notes" id="chkModalNotes" class="form-textarea" rows="2" maxlength="255" placeholder="Briefly describe what needs attention."></textarea>
             </div>
 
             <div style="display: flex; justify-content: flex-end; gap: 10px;">
@@ -1035,28 +1006,71 @@ function closePartsRequestModal() {
     document.getElementById('partsRequestModal').style.display = 'none';
 }
 
-function openChecklistModal(itemId, name, status, measurement, notes, photoUrl) {
+function openChecklistModal(itemId, name, status, measurement, notes, itemKey) {
     document.getElementById('chkModalItemId').value = itemId;
     document.getElementById('chkModalTitle').textContent = name;
     document.getElementById('chkModalStatus').value = status || 'pass';
     document.getElementById('chkModalMeasurement').value = measurement || '';
     document.getElementById('chkModalNotes').value = notes || '';
-    document.getElementById('chkModalExistingPhoto').value = photoUrl || '';
-
-    const preview = document.getElementById('chkModalPhotoPreview');
-    if (photoUrl) {
-        preview.textContent = 'Existing photo attached: ' + photoUrl;
-    } else {
-        preview.textContent = '';
-    }
-
+    const measurementRules = {
+        car_brake_pad_thickness: { min: 0, max: 20, unit: 'mm' },
+        car_tire_tread_depth: { min: 0, max: 15, unit: 'mm' },
+        bike_front_tire_depth: { min: 0, max: 15, unit: 'mm' },
+        bike_rear_tire_depth: { min: 0, max: 15, unit: 'mm' },
+        car_battery_voltage: { min: 0, max: 16, unit: 'V' },
+        bike_battery_voltage: { min: 0, max: 16, unit: 'V' }
+    };
+    const rule = measurementRules[itemKey] || null;
+    const needsMeasurement = Boolean(rule);
+    const measurementInput = document.getElementById('chkModalMeasurement');
+    measurementInput.dataset.measurementRequired = needsMeasurement ? '1' : '0';
+    measurementInput.min = rule ? rule.min : '';
+    measurementInput.max = rule ? rule.max : '';
+    measurementInput.placeholder = rule ? `${rule.min}–${rule.max} ${rule.unit}` : 'Enter measured value';
+    document.getElementById('chkModalMeasurementHint').textContent = rule ? `Allowed range: ${rule.min}–${rule.max} ${rule.unit}.` : 'Enter a number for items measured in mm or volts.';
+    measurementInput.required = needsMeasurement && ['caution', 'fail'].includes(status);
+    document.getElementById('chkModalMeasurementWrap').style.display = needsMeasurement ? 'block' : 'none';
+    document.getElementById('chkModalStatus').onchange = updateChecklistNoteRequirement;
+    updateChecklistNoteRequirement();
     document.getElementById('checklistModal').style.display = 'flex';
+}
+function updateChecklistNoteRequirement() {
+    const status = document.getElementById('chkModalStatus').value;
+    const required = status === 'caution' || status === 'fail';
+    const notes = document.getElementById('chkModalNotes');
+    notes.required = required;
+    document.getElementById('chkModalNotesWrap').style.display = required ? 'block' : 'none';
+    const measurement = document.getElementById('chkModalMeasurement');
+    measurement.required = measurement.dataset.measurementRequired === '1' && required;
+}
+function validateChecklistModal() {
+    const status = document.getElementById('chkModalStatus').value;
+    if ((status === 'caution' || status === 'fail') && !document.getElementById('chkModalNotes').value.trim()) {
+        alert('Add a short note before saving a Warn or Fail result.');
+        return false;
+    }
+    if (document.getElementById('chkModalMeasurement').required && !document.getElementById('chkModalMeasurement').value.trim()) {
+        alert('Enter the measured value before saving this inspection result.');
+        return false;
+    }
+    const measurement = document.getElementById('chkModalMeasurement');
+    if (measurement.required) {
+        const value = Number(measurement.value);
+        if (!Number.isFinite(value) || value < Number(measurement.min) || value > Number(measurement.max)) {
+            alert(`Enter a value from ${measurement.min} to ${measurement.max} ${measurement.placeholder.split(' ').pop()}.`);
+            return false;
+        }
+    }
+    return true;
 }
 function closeChecklistModal() {
     document.getElementById('checklistModal').style.display = 'none';
 }
 
-function openMechFinishModal(bayId, orderId, plateNumber) {
+function openMechFinishModal(bayId, orderId, plateNumber, hasPendingParts = false) {
+    if (hasPendingParts && !window.confirm('A parts request is still pending Stock Control approval. Finishing will not approve it. Continue finishing this job?')) {
+        return;
+    }
     document.getElementById('mModalBayId').value = bayId;
     document.getElementById('mModalOrderId').value = orderId;
     document.getElementById('mModalPlate').textContent = plateNumber;

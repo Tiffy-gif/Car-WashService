@@ -49,59 +49,101 @@ class TechnicalManager {
         $existingTasks = $tasksStmt->fetchAll(PDO::FETCH_ASSOC);
 
         // Fetch order items to determine services
-        $itemsStmt = $pdo->prepare("SELECT * FROM order_items WHERE order_id = ?");
+        $itemsStmt = $pdo->prepare("SELECT oi.*, s.category AS service_category FROM order_items oi LEFT JOIN services s ON s.id = oi.service_id WHERE oi.order_id = ? AND oi.item_type IN ('service', 'repair') ORDER BY oi.id ASC");
         $itemsStmt->execute([$orderId]);
         $orderItems = $itemsStmt->fetchAll(PDO::FETCH_ASSOC);
 
-        $hasOilService = false;
-        $reservedOilLiters = 4.0; // default standard oil capacity
+        $technicalServices = [];
+        $seenTechnicalServices = [];
         foreach ($orderItems as $it) {
-            $nameLower = strtolower($it['service_name'] ?? '');
-            if (str_contains($nameLower, 'oil') || str_contains($nameLower, 'engine oil') || str_contains($nameLower, 'filter')) {
-                $hasOilService = true;
-                if (!empty($it['qty']) && (float)$it['qty'] > 0) {
-                    $reservedOilLiters = (float)$it['qty'];
+            $name = trim((string)($it['service_name'] ?? ''));
+            $nameLower = strtolower($name);
+            $category = strtolower((string)($it['service_category'] ?? ''));
+            $isOil = str_contains($nameLower, 'oil change') || str_contains($nameLower, 'oil service');
+            $isTire = str_contains($nameLower, 'tire') || str_contains($nameLower, 'tyre') || str_contains($nameLower, 'wheel balance');
+            if (!$isOil && !$isTire && !in_array($category, ['repair', 'maintenance'], true)) continue;
+            $service = ['type' => $isOil ? 'oil_change' : 'repair', 'title' => $name ?: 'Technical Service'];
+            $serviceKey = $service['type'] . ':' . mb_strtolower(trim($service['title']));
+            if (isset($seenTechnicalServices[$serviceKey])) continue;
+            $seenTechnicalServices[$serviceKey] = true;
+            $technicalServices[] = $service;
+        }
+
+        // Ensure exactly one task per ordered technical service. Reuse a matching
+        // legacy waiting task where possible; never invent an un-ordered oil job.
+        $insertTask = $pdo->prepare("INSERT INTO order_tasks (order_id, task_type, title, sequence, lane, status, bay_id, assigned_user_id, parts_status, created_at, updated_at) VALUES (?, ?, ?, ?, 'lane_1', 'waiting', ?, ?, 'none', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)");
+        $nextSequence = 0;
+        foreach ($existingTasks as $existingTask) {
+            if (in_array($existingTask['task_type'], ['oil_change', 'repair'], true)) {
+                $nextSequence = max($nextSequence, (int)$existingTask['sequence']);
+            }
+        }
+        $usedTaskIds = [];
+        foreach ($technicalServices as $service) {
+            $matchingTask = null;
+            foreach ($existingTasks as $existingTask) {
+                if (isset($usedTaskIds[(int)$existingTask['id']])) continue;
+                if ($existingTask['task_type'] === $service['type'] && mb_strtolower(trim((string)$existingTask['title'])) === mb_strtolower(trim($service['title']))) {
+                    $matchingTask = $existingTask;
+                    break;
                 }
             }
-        }
-
-        $lane1Exists = false;
-        $lane2Exists = false;
-
-        foreach ($existingTasks as $t) {
-            if (($t['lane'] ?? 'lane_1') === 'lane_1') {
-                $lane1Exists = true;
+            if ($matchingTask) {
+                $usedTaskIds[(int)$matchingTask['id']] = true;
+                continue;
             }
-            if (($t['lane'] ?? '') === 'lane_2' || $t['task_type'] === 'inspection') {
-                $lane2Exists = true;
+            $legacyTask = null;
+            foreach ($existingTasks as $existingTask) {
+                if (!isset($usedTaskIds[(int)$existingTask['id']]) && $existingTask['task_type'] === $service['type'] && $existingTask['status'] === 'waiting') {
+                    $legacyTask = $existingTask;
+                    break;
+                }
+            }
+            if ($legacyTask) {
+                $pdo->prepare("UPDATE order_tasks SET title = ?, assigned_user_id = COALESCE(?, assigned_user_id), updated_at = CURRENT_TIMESTAMP WHERE id = ?")
+                    ->execute([$service['title'], $techId, (int)$legacyTask['id']]);
+                $usedTaskIds[(int)$legacyTask['id']] = true;
+                continue;
+            }
+            $nextSequence++;
+            $insertTask->execute([$orderId, $service['type'], $service['title'], $nextSequence, $order['bay_id'] ?? 4, $techId]);
+        }
+
+        foreach ($existingTasks as $existingTask) {
+            $taskId = (int)$existingTask['id'];
+            if (in_array($existingTask['task_type'], ['oil_change', 'repair'], true)
+                && !isset($usedTaskIds[$taskId])
+                && !in_array($existingTask['status'], ['completed', 'cancelled'], true)) {
+                $pdo->prepare("UPDATE order_tasks SET status = 'cancelled', updated_at = CURRENT_TIMESTAMP WHERE id = ?")
+                    ->execute([$taskId]);
             }
         }
 
-        // Create Lane 1: Mechanical / Oil Drain & Refill task if missing
-        if (!$lane1Exists) {
-            $title = $hasOilService ? 'Engine Oil Drain & Refill' : 'Mechanical Service & Repair';
-            $taskType = $hasOilService ? 'oil_change' : 'repair';
-            $pdo->prepare("
-                INSERT INTO order_tasks (
-                    order_id, task_type, title, sequence, lane, status, bay_id,
-                    assigned_user_id, reserved_oil_liters, actual_oil_used, parts_status, created_at, updated_at
-                ) VALUES (?, ?, ?, 1, 'lane_1', 'waiting', ?, ?, ?, ?, 'none', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-            ")->execute([$orderId, $taskType, $title, $order['bay_id'] ?? 4, $techId, $reservedOilLiters, $reservedOilLiters]);
-        }
-
-        // Create Lane 2: Guided Multi-Point Inspection task if missing
-        $existingInspection = (int)$pdo->query("SELECT COUNT(*) FROM order_tasks WHERE order_id = {$orderId} AND (lane = 'lane_2' OR task_type = 'inspection')")->fetchColumn();
-        if ($existingInspection === 0) {
+        // Inspection follows ordered technician services and is not created for wash-only orders.
+        $inspectionStmt = $pdo->prepare("SELECT * FROM order_tasks WHERE order_id = ? AND task_type = 'inspection' ORDER BY sequence, id LIMIT 1");
+        $inspectionStmt->execute([$orderId]);
+        $inspectionTask = $inspectionStmt->fetch(PDO::FETCH_ASSOC);
+        if ($technicalServices && !$inspectionTask) {
+            $maxSequence = (int)$pdo->query("SELECT COALESCE(MAX(sequence), 0) FROM order_tasks WHERE order_id = {$orderId} AND task_type IN ('oil_change', 'repair') AND status != 'cancelled'")->fetchColumn();
             $pdo->prepare("
                 INSERT INTO order_tasks (
                     order_id, task_type, title, sequence, lane, status, bay_id,
                     assigned_user_id, parts_status, created_at, updated_at
-                ) VALUES (?, 'inspection', 'Guided Multi-Point Safety Inspection', 2, 'lane_2', 'waiting', ?, ?, 'none', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-            ")->execute([$orderId, $order['bay_id'] ?? 4, $techId]);
+                ) VALUES (?, 'inspection', 'Guided Multi-Point Safety Inspection', ?, 'lane_2', 'waiting', ?, ?, 'none', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+            ")->execute([$orderId, $maxSequence + 1, $order['bay_id'] ?? 4, $techId]);
+        } elseif ($technicalServices && $inspectionTask && !in_array($inspectionTask['status'], ['completed', 'cancelled'], true)) {
+            $maxSequence = (int)$pdo->query("SELECT COALESCE(MAX(sequence), 0) FROM order_tasks WHERE order_id = {$orderId} AND task_type IN ('oil_change', 'repair') AND status != 'cancelled'")->fetchColumn();
+            $pdo->prepare("UPDATE order_tasks SET sequence = ?, lane = 'lane_2', updated_at = CURRENT_TIMESTAMP WHERE id = ?")
+                ->execute([$maxSequence + 1, (int)$inspectionTask['id']]);
+        } elseif (!$technicalServices && $inspectionTask && !in_array($inspectionTask['status'], ['completed', 'cancelled'], true)) {
+            $pdo->prepare("UPDATE order_tasks SET status = 'cancelled', updated_at = CURRENT_TIMESTAMP WHERE order_id = ? AND task_type = 'inspection' AND status NOT IN ('completed', 'cancelled')")
+                ->execute([$orderId]);
         }
 
-        // Ensure default guided inspection checklist items exist
-        self::ensureDefaultChecklist($pdo, $orderId);
+        // Only orders with an ordered technical service require an inspection.
+        if ($technicalServices) {
+            self::ensureDefaultChecklist($pdo, $orderId);
+        }
 
         AuditLogger::log('JOB_ORDER_CREATED', "Job Order {$jobUid} initialized with 2 simultaneous lanes (Oil/Mechanical & Guided Inspection) for vehicle {$order['plate_number']}", 'order', (string)$orderId, $techId, $techName ?? 'Technician');
 
@@ -116,34 +158,62 @@ class TechnicalManager {
      * Ensure standard guided inspection items exist for an order.
      */
     public static function ensureDefaultChecklist(PDO $pdo, int $orderId): void {
-        $existingKeys = $pdo->query("SELECT item_key FROM inspection_checklists WHERE order_id = {$orderId}")->fetchAll(PDO::FETCH_COLUMN) ?: [];
-
-        $defaultItems = [
-            [
-                'key' => 'brake_pad_thickness',
-                'name' => 'Brake Pad Thickness (mm)',
-                'mandatory' => 1,
-                'notes' => 'Minimum safe thickness 3.0mm'
-            ],
-            [
-                'key' => 'tire_tread_depth',
-                'name' => 'Tire Tread Depth (mm)',
-                'mandatory' => 1,
-                'notes' => 'Minimum legal depth 2.0mm'
-            ],
-            [
-                'key' => 'battery_health',
-                'name' => 'Battery Voltage & Terminals',
-                'mandatory' => 1,
-                'notes' => 'Check cranking voltage (12.4V - 12.8V) and terminal corrosion'
-            ],
-            [
-                'key' => 'underbody_leaks',
-                'name' => 'Underbody & Oil Filter Seal Check',
-                'mandatory' => 1,
-                'notes' => 'Verify drain plug washer and filter rubber gasket seal'
-            ],
+        $vehicleStmt = $pdo->prepare("SELECT vehicle_type FROM orders WHERE id = ?");
+        $vehicleStmt->execute([$orderId]);
+        $vehicleType = strtolower((string)$vehicleStmt->fetchColumn());
+        $isMotorbike = in_array($vehicleType, ['motorbike', 'motorcycle', 'bike'], true);
+        $defaultItems = $isMotorbike ? [
+            ['key' => 'bike_front_brake', 'name' => 'Front Brake Condition', 'notes' => 'Inspect brake operation and visible wear.'],
+            ['key' => 'bike_rear_brake', 'name' => 'Rear Brake Condition', 'notes' => 'Inspect rear brake operation and visible wear.'],
+            ['key' => 'bike_front_tire_depth', 'name' => 'Front Tire Tread Depth (mm)', 'notes' => 'Record measured tread depth in millimeters.'],
+            ['key' => 'bike_rear_tire_depth', 'name' => 'Rear Tire Tread Depth (mm)', 'notes' => 'Record measured tread depth in millimeters.'],
+            ['key' => 'bike_battery_voltage', 'name' => 'Battery Voltage (V)', 'notes' => 'Record measured battery voltage.'],
+            ['key' => 'bike_chain_condition', 'name' => 'Chain & Drive Condition', 'notes' => 'Check chain tension, lubrication, and visible wear.'],
+            ['key' => 'bike_oil_leak', 'name' => 'Engine Oil Leak Check', 'notes' => 'Inspect the engine and drain area for leaks.'],
+        ] : [
+            ['key' => 'car_brake_pad_thickness', 'name' => 'Brake Pad Thickness (mm)', 'notes' => 'Record measured brake pad thickness in millimeters.'],
+            ['key' => 'car_tire_tread_depth', 'name' => 'Tire Tread Depth (mm)', 'notes' => 'Record measured tread depth in millimeters.'],
+            ['key' => 'car_battery_voltage', 'name' => 'Battery Voltage (V)', 'notes' => 'Record measured battery voltage.'],
+            ['key' => 'car_fluid_leaks', 'name' => 'Fluid Leak Check', 'notes' => 'Inspect engine bay and underbody for visible leaks.'],
+            ['key' => 'car_lights', 'name' => 'Lights & Indicators', 'notes' => 'Check exterior lights and turn indicators.'],
+            ['key' => 'car_wipers', 'name' => 'Wipers & Windshield', 'notes' => 'Check wipers and windshield condition.'],
         ];
+
+        // Migrate generic legacy keys to this vehicle's correct checklist.
+        $legacyMap = $isMotorbike ? [
+            'brake_pad_thickness' => 'bike_front_brake',
+            'tire_tread_depth' => 'bike_front_tire_depth',
+            'battery_health' => 'bike_battery_voltage',
+            'underbody_leaks' => 'bike_oil_leak',
+        ] : [
+            'brake_pad_thickness' => 'car_brake_pad_thickness',
+            'tire_tread_depth' => 'car_tire_tread_depth',
+            'battery_health' => 'car_battery_voltage',
+            'underbody_leaks' => 'car_fluid_leaks',
+        ];
+        foreach ($legacyMap as $oldKey => $newKey) {
+            $exists = $pdo->prepare("SELECT id FROM inspection_checklists WHERE order_id = ? AND item_key = ? LIMIT 1");
+            $exists->execute([$orderId, $newKey]);
+            if (!$exists->fetchColumn()) {
+                $pdo->prepare("UPDATE inspection_checklists SET item_key = ? WHERE order_id = ? AND item_key = ?")
+                    ->execute([$newKey, $orderId, $oldKey]);
+            } else {
+                $pdo->prepare("DELETE FROM inspection_checklists WHERE order_id = ? AND item_key = ?")
+                    ->execute([$orderId, $oldKey]);
+            }
+        }
+        // Remove duplicate rows by key, preserving the earliest recorded result.
+        $existingStmt = $pdo->prepare("SELECT id, item_key FROM inspection_checklists WHERE order_id = ? ORDER BY id ASC");
+        $existingStmt->execute([$orderId]);
+        $existingKeys = [];
+        foreach ($existingStmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $key = strtolower(trim((string)$row['item_key']));
+            if (isset($existingKeys[$key])) {
+                $pdo->prepare("DELETE FROM inspection_checklists WHERE id = ?")->execute([(int)$row['id']]);
+            } else {
+                $existingKeys[$key] = true;
+            }
+        }
 
         $ins = $pdo->prepare("
             INSERT INTO inspection_checklists (
@@ -152,8 +222,8 @@ class TechnicalManager {
         ");
 
         foreach ($defaultItems as $item) {
-            if (!in_array($item['key'], $existingKeys, true)) {
-                $ins->execute([$orderId, $item['key'], $item['name'], $item['mandatory'], $item['notes']]);
+            if (!isset($existingKeys[$item['key']])) {
+                $ins->execute([$orderId, $item['key'], $item['name'], 1, $item['notes']]);
             }
         }
     }
@@ -179,6 +249,13 @@ class TechnicalManager {
         }
 
         $orderId = (int)$task['order_id'];
+
+        $priorTaskStmt = $pdo->prepare("SELECT title FROM order_tasks WHERE order_id = ? AND sequence < ? AND task_type IN ('oil_change', 'repair', 'inspection') AND status NOT IN ('completed', 'cancelled') ORDER BY sequence, id LIMIT 1");
+        $priorTaskStmt->execute([$orderId, (int)$task['sequence']]);
+        $priorTask = $priorTaskStmt->fetchColumn();
+        if ($priorTask) {
+            throw new Exception("Complete '{$priorTask}' before starting '{$task['title']}'.");
+        }
 
         // Enforce "No receipt, no wash/work"
         OrderGate::assertReceiptPrinted($pdo, $orderId, $managerPin, $overrideReason, $managerUsername, $userId, $userName, 'mechanic');
@@ -206,7 +283,6 @@ class TechnicalManager {
         int $itemId,
         string $status,
         ?string $measurement = null,
-        ?string $photoUrl = null,
         ?string $notes = null,
         ?int $userId = null,
         ?string $userName = null
@@ -224,43 +300,69 @@ class TechnicalManager {
             throw new Exception("Checklist item ID {$itemId} not found.");
         }
 
-        // Keep existing photo if new one is not uploaded; assign certified digital inspection sign-off on pass if none
-        $finalPhotoUrl = $photoUrl ?: ($item['photo_url'] ?? null);
-        if ($status === 'pass' && empty($finalPhotoUrl)) {
-            $finalPhotoUrl = 'certified_digital_inspection';
+        // Never create measurements that the technician did not provide.
+        $requiresMeasurement = self::inspectionMeasurementRule($item);
+        $finalMeasurement = $status === 'pass'
+            ? null
+            : (($measurement !== null && trim($measurement) !== '') ? trim($measurement) : null);
+        $finalNotes = trim((string)($notes ?? ''));
+        if (in_array($status, ['caution', 'fail'], true) && $finalNotes === '') {
+            throw new Exception('Add a short note before saving a Warn or Fail result.');
+        }
+        if (in_array($status, ['caution', 'fail'], true) && mb_strlen($finalNotes) > 255) {
+            throw new Exception('Inspection note must be 255 characters or fewer.');
+        }
+        if ($finalMeasurement !== null && trim($finalMeasurement) !== '' && !is_numeric($finalMeasurement)) {
+            throw new Exception('Measurement must be a number.');
+        }
+        if ($requiresMeasurement && in_array($status, ['caution', 'fail'], true)) {
+            if ($finalMeasurement === null || !is_numeric($finalMeasurement)) {
+                throw new Exception('Enter a measured number before saving this Warn or Fail result.');
+            }
+            $numericMeasurement = (float)$finalMeasurement;
+            if ($numericMeasurement < $requiresMeasurement['min'] || $numericMeasurement > $requiresMeasurement['max']) {
+                throw new Exception("Measurement for '{$item['item_name']}' must be between {$requiresMeasurement['min']} and {$requiresMeasurement['max']} {$requiresMeasurement['unit']}.");
+            }
         }
 
         $pdo->prepare("
             UPDATE inspection_checklists
-            SET status = ?, measurement_value = ?, photo_url = ?, notes = ?, checked_by_id = ?, checked_by_name = ?, checked_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+            SET status = ?, measurement_value = ?, notes = ?, checked_by_id = ?, checked_by_name = ?, checked_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
             WHERE id = ?
-        ")->execute([$status, $measurement, $finalPhotoUrl, $notes, $userId, $userName, $itemId]);
+        ")->execute([$status, $finalMeasurement, $finalNotes, $userId, $userName, $itemId]);
 
-        // Auto-complete inspection task when all mandatory checklist items have passed
         $orderId = (int)$item['order_id'];
         $unpassedCount = (int)$pdo->query("SELECT COUNT(*) FROM inspection_checklists WHERE order_id = {$orderId} AND is_mandatory = 1 AND status != 'pass'")->fetchColumn();
-        if ($unpassedCount === 0) {
-            $pdo->prepare("
-                UPDATE order_tasks
-                SET status = 'completed', completed_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
-                WHERE order_id = ? AND task_type = 'inspection' AND status != 'completed'
-            ")->execute([$orderId]);
-        }
 
-        AuditLogger::log('INSPECTION_ITEM_UPDATED', "Inspection item '{$item['item_name']}' set to {$status} (Val: {$measurement}) by {$userName}", 'inspection', (string)$itemId, $userId, $userName);
+        AuditLogger::log('INSPECTION_ITEM_UPDATED', "Inspection item '{$item['item_name']}' set to {$status}" . ($finalMeasurement !== null ? " (Measurement: {$finalMeasurement})" : '') . " by {$userName}", 'inspection', (string)$itemId, $userId, $userName);
 
         return [
             'success' => true,
             'item_id' => $itemId,
             'status' => $status,
-            'photo_url' => $finalPhotoUrl,
             'all_passed' => ($unpassedCount === 0),
             'message' => "Checklist item '{$item['item_name']}' updated to {$status}."
         ];
     }
 
+    /** Return the allowed measured range for inspection fields that need numbers. */
+    public static function inspectionMeasurementRule(array $item): ?array {
+        $key = strtolower(trim((string)($item['item_key'] ?? '')));
+        $name = strtolower(trim((string)($item['item_name'] ?? '')));
+        if (str_contains($key, 'brake_pad') || str_contains($name, 'brake pad thickness')) {
+            return ['min' => 0, 'max' => 20, 'unit' => 'mm'];
+        }
+        if (str_contains($key, 'tire_depth') || str_contains($key, 'tread_depth') || str_contains($name, 'tire tread') || str_contains($name, 'tyre tread')) {
+            return ['min' => 0, 'max' => 15, 'unit' => 'mm'];
+        }
+        if (str_contains($key, 'battery_voltage') || str_contains($name, 'voltage') || str_contains($name, 'battery volts')) {
+            return ['min' => 0, 'max' => 16, 'unit' => 'V'];
+        }
+        return null;
+    }
+
     /**
-     * Quick pass all inspection items for an order.
+     * Bulk passing is disabled: checklist results must come from actual checks.
      */
     public static function passAllChecklistItems(
         PDO $pdo,
@@ -268,47 +370,11 @@ class TechnicalManager {
         ?int $userId = null,
         ?string $userName = null
     ): array {
-        $stmt = $pdo->prepare("SELECT * FROM inspection_checklists WHERE order_id = ?");
-        $stmt->execute([$orderId]);
-        $items = $stmt->fetchAll(PDO::FETCH_ASSOC);
-
-        $defaultSpecs = [
-            'brake_pad_thickness' => '5.5 mm',
-            'tire_tread_depth' => '4.2 mm',
-            'battery_health' => '12.6 V (Good)',
-            'underbody_leaks' => 'No leaks / Clean'
-        ];
-
-        foreach ($items as $it) {
-            $defVal = $defaultSpecs[$it['item_key']] ?? '5.0 mm';
-            $val = !empty($it['measurement_value']) ? $it['measurement_value'] : $defVal;
-            $photo = !empty($it['photo_url']) ? $it['photo_url'] : 'certified_digital_inspection';
-
-            $pdo->prepare("
-                UPDATE inspection_checklists
-                SET status = 'pass', measurement_value = ?, photo_url = ?, checked_by_id = ?, checked_by_name = ?, checked_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
-                WHERE id = ?
-            ")->execute([$val, $photo, $userId, $userName, $it['id']]);
-        }
-
-        // Auto-complete inspection task in order_tasks
-        $pdo->prepare("
-            UPDATE order_tasks
-            SET status = 'completed', completed_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
-            WHERE order_id = ? AND task_type = 'inspection' AND status != 'completed'
-        ")->execute([$orderId]);
-
-        AuditLogger::log('INSPECTION_ALL_PASSED', "All inspection items marked PASS by {$userName}", 'order', (string)$orderId, $userId, $userName);
-
-        return [
-            'success' => true,
-            'order_id' => $orderId,
-            'message' => 'All inspection items verified and passed.'
-        ];
+        throw new Exception('Bulk inspection approval is disabled. Record each checklist result using the actual inspection findings.');
     }
 
     /**
-     * Validate that all mandatory checklist items are PASSED with photos.
+     * Validate that all mandatory checklist items have a recorded result.
      * Throws Exception or returns array.
      */
     public static function validateInspectionChecklist(PDO $pdo, int $orderId): array {
@@ -321,20 +387,20 @@ class TechnicalManager {
         }
 
         foreach ($items as $it) {
-            if ($it['status'] !== 'pass') {
+            if ($it['status'] === 'pending') {
                 return [
                     'passed' => false,
                     'error' => 'MANDATORY_INSPECTION_INCOMPLETE',
                     'blocking_item' => $it,
-                    'message' => "Cannot finish job: Mandatory inspection item '{$it['item_name']}' has not passed (Current status: " . strtoupper($it['status']) . "). Every mandatory item must be marked 'PASS'."
+                    'message' => "Cannot finish job: record a result for '{$it['item_name']}'."
                 ];
             }
-            if (empty($it['photo_url'])) {
+            if (in_array($it['status'], ['caution', 'fail'], true) && trim((string)($it['notes'] ?? '')) === '') {
                 return [
                     'passed' => false,
-                    'error' => 'MANDATORY_PHOTO_REQUIRED',
+                    'error' => 'INSPECTION_NOTE_REQUIRED',
                     'blocking_item' => $it,
-                    'message' => "Cannot finish job: Mandatory inspection item '{$it['item_name']}' requires an inspection photo before completion."
+                    'message' => "Cannot finish job: add a note for '{$it['item_name']}' marked " . strtoupper($it['status']) . "."
                 ];
             }
         }
@@ -346,7 +412,7 @@ class TechnicalManager {
      * Adjust oil quantity if actual amount used differs from reserved amount.
      * Automatically adjusts stock deduction and updates order item.
      */
-    public static function adjustOilUsage(PDO $pdo, int $orderId, float $actualOilUsed, int $userId, string $userName): array {
+    public static function adjustOilUsage(PDO $pdo, int $orderId, float $actualOilUsed, int $oilProductId, int $userId, string $userName): array {
         if ($actualOilUsed <= 0) {
             throw new Exception("Actual oil used must be greater than zero.");
         }
@@ -359,73 +425,49 @@ class TechnicalManager {
             throw new Exception("Order ID {$orderId} not found.");
         }
 
-        // Find oil item on order
-        $itStmt = $pdo->prepare("
-            SELECT * FROM order_items 
-            WHERE order_id = ? AND (product_id IS NOT NULL OR LOWER(service_name) LIKE '%oil%') 
-            ORDER BY id ASC LIMIT 1
-        ");
-        $itStmt->execute([$orderId]);
-        $oilItem = $itStmt->fetch(PDO::FETCH_ASSOC);
-
-        $reservedQty = (float)($oilItem['qty'] ?? 4.0);
-        $diff = round($actualOilUsed - $reservedQty, 2);
+        if ($oilProductId <= 0) {
+            throw new Exception('Select the engine oil product used for this service.');
+        }
+        $pStmt = $pdo->prepare("SELECT id, name_en, category, unit, stock_qty FROM products WHERE id = ? AND is_active = 1 FOR UPDATE");
+        $pStmt->execute([$oilProductId]);
+        $prod = $pStmt->fetch(PDO::FETCH_ASSOC);
+        if (!$prod || strtolower((string)$prod['category']) !== 'engine_oil') {
+            throw new Exception('Select an active engine oil product.');
+        }
+        $packageText = strtolower((string)$prod['unit'] . ' ' . (string)$prod['name_en']);
+        $packageLiters = 0.0;
+        if (preg_match('/(\d+(?:\.\d+)?)\s*(?:l|liter|litre)s?\b/i', $packageText, $matches)) {
+            $packageLiters = (float)$matches[1];
+        } elseif (preg_match('/^(?:l|liter|litre)s?$/i', trim((string)$prod['unit']))) {
+            $packageLiters = 1.0;
+        }
+        if ($packageLiters <= 0) {
+            throw new Exception('This product has no usable package size. Set its unit to a size such as can (4L) or liter.');
+        }
+        $packagesUsed = (int)ceil($actualOilUsed / $packageLiters);
+        $prevStock = (int)$prod['stock_qty'];
+        if ($prevStock < $packagesUsed) {
+            throw new Exception("Insufficient stock: {$prod['name_en']} needs {$packagesUsed} package(s), but only {$prevStock} remain.");
+        }
+        $newStock = $prevStock - $packagesUsed;
 
         // Update actual_oil_used on orders and order_tasks
         $pdo->prepare("UPDATE orders SET actual_oil_used = ? WHERE id = ?")->execute([$actualOilUsed, $orderId]);
         $pdo->prepare("UPDATE order_tasks SET actual_oil_used = ? WHERE order_id = ? AND task_type = 'oil_change'")
             ->execute([$actualOilUsed, $orderId]);
 
-        // If actual exceeds reserved, deduct extra oil from inventory ledger
-        if ($diff > 0 && !empty($oilItem['product_id'])) {
-            $prodId = (int)$oilItem['product_id'];
-            $pStmt = $pdo->prepare("SELECT id, name_en, stock_qty FROM products WHERE id = ?");
-            $pStmt->execute([$prodId]);
-            $prod = $pStmt->fetch(PDO::FETCH_ASSOC);
-
-            if ($prod) {
-                $prevStock = (int)$prod['stock_qty'];
-                $extraToDeduct = (int)ceil($diff); // Can/liter unit
-                $newStock = max(0, $prevStock - $extraToDeduct);
-
-                $pdo->prepare("UPDATE products SET stock_qty = ? WHERE id = ?")->execute([$newStock, $prodId]);
-
-                StockControl::addLedgerEntry(
-                    $prodId,
-                    $prod['name_en'],
-                    'used',
-                    (float)$extraToDeduct,
-                    (float)$prevStock,
-                    (float)$newStock,
-                    $order['order_number'],
-                    "Extra oil consumed ({$actualOilUsed}L used vs {$reservedQty}L reserved, +{$diff}L) on Order {$order['order_number']}",
-                    $userId
-                );
-            }
-        }
-
-        // Update order_items quantity and line total if product item
-        if ($oilItem) {
-            $unitPrice = (float)$oilItem['price_usd'] / max(1.0, (float)$oilItem['qty']);
-            $newPrice = round($unitPrice * $actualOilUsed, 2);
-            $pdo->prepare("UPDATE order_items SET qty = ?, price_usd = ? WHERE id = ?")
-                ->execute([$actualOilUsed, $newPrice, $oilItem['id']]);
-
-            // Re-sum total on order
-            $sum = (float)$pdo->query("SELECT COALESCE(SUM(price_usd), 0) FROM order_items WHERE order_id = {$orderId}")->fetchColumn();
-            $pdo->prepare("UPDATE orders SET subtotal_usd = ?, total_usd = ? - COALESCE(discount_usd, 0) WHERE id = ?")
-                ->execute([$sum, $sum, $orderId]);
-        }
-
-        AuditLogger::log('OIL_ADJUSTED', "Technician {$userName} adjusted oil from {$reservedQty}L to {$actualOilUsed}L on Order #{$orderId} (diff: {$diff}L). Stock deduction updated.", 'order', (string)$orderId, $userId, $userName);
+        // Record shop supply usage without changing the customer's bill.
+        $pdo->prepare("UPDATE products SET stock_qty = ? WHERE id = ?")->execute([$newStock, $oilProductId]);
+        StockControl::addLedgerEntry($oilProductId, $prod['name_en'], 'used', (float)$packagesUsed, (float)$prevStock, (float)$newStock, $order['order_number'], "Engine oil usage {$actualOilUsed}L (deducted {$packagesUsed} package(s) of {$packageLiters}L) on Order {$order['order_number']}", $userId);
+        AuditLogger::log('OIL_ADJUSTED', "Technician {$userName} recorded {$actualOilUsed}L from {$prod['name_en']} on Order #{$orderId}; {$packagesUsed} package(s) deducted.", 'order', (string)$orderId, $userId, $userName);
 
         return [
             'success' => true,
             'order_id' => $orderId,
-            'previous_reserved' => $reservedQty,
             'actual_oil_used' => $actualOilUsed,
-            'difference' => $diff,
-            'message' => "Oil usage adjusted to {$actualOilUsed}L. Inventory deduction follows adjusted amount."
+            'product_id' => $oilProductId,
+            'packages_deducted' => $packagesUsed,
+            'message' => "Recorded {$actualOilUsed}L used and deducted {$packagesUsed} package(s) of {$prod['name_en']} from stock."
         ];
     }
 
@@ -437,7 +479,8 @@ class TechnicalManager {
         int $taskId,
         int $userId,
         string $userName,
-        ?float $actualOilUsed = null
+        ?float $actualOilUsed = null,
+        ?int $oilProductId = null
     ): array {
         $tStmt = $pdo->prepare("SELECT * FROM order_tasks WHERE id = ?");
         $tStmt->execute([$taskId]);
@@ -446,8 +489,15 @@ class TechnicalManager {
         if (!$task) {
             throw new Exception("Task ID {$taskId} not found.");
         }
+        if ($task['status'] === 'completed') {
+            throw new Exception("Task '{$task['title']}' is already completed.");
+        }
 
         $orderId = (int)$task['order_id'];
+
+        if ($task['task_type'] === 'oil_change' && ($actualOilUsed === null || $actualOilUsed <= 0)) {
+            throw new Exception('Enter the actual oil volume used before finishing this task.');
+        }
 
         // If Lane 2 (Inspection) or inspection task: strictly validate mandatory checklist items
         if ($task['task_type'] === 'inspection' || $task['lane'] === 'lane_2') {
@@ -457,18 +507,27 @@ class TechnicalManager {
             }
         }
 
-        // If Lane 1 / Oil change: handle oil adjustment if provided
-        if ($task['task_type'] === 'oil_change' && $actualOilUsed !== null && $actualOilUsed > 0) {
-            self::adjustOilUsage($pdo, $orderId, $actualOilUsed, $userId, $userName);
+        $ownsTransaction = !$pdo->inTransaction();
+        if ($ownsTransaction) $pdo->beginTransaction();
+        try {
+            if ($task['task_type'] === 'oil_change') {
+                self::adjustOilUsage($pdo, $orderId, $actualOilUsed, (int)$oilProductId, $userId, $userName);
+            }
+
+            $pdo->prepare("
+                UPDATE order_tasks
+                SET status = 'completed', completed_at = CURRENT_TIMESTAMP, completed_by_user_id = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE id = ? AND status != 'completed'
+            ")->execute([$userId, $taskId]);
+            if ($pdo->rowCount() !== 1) {
+                throw new Exception("Task '{$task['title']}' was already completed by another user.");
+            }
+            AuditLogger::log('TASK_FINISHED', "Technician completed task '{$task['title']}' (Lane: {$task['lane']}) on Order #{$orderId}", 'order_task', (string)$taskId, $userId, $userName);
+            if ($ownsTransaction) $pdo->commit();
+        } catch (Throwable $e) {
+            if ($ownsTransaction && $pdo->inTransaction()) $pdo->rollBack();
+            throw $e;
         }
-
-        $pdo->prepare("
-            UPDATE order_tasks 
-            SET status = 'completed', completed_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP 
-            WHERE id = ?
-        ")->execute([$taskId]);
-
-        AuditLogger::log('TASK_FINISHED', "Technician completed task '{$task['title']}' (Lane: {$task['lane']}) on Order #{$orderId}", 'order_task', (string)$taskId, $userId, $userName);
 
         return [
             'success' => true,
@@ -479,7 +538,7 @@ class TechnicalManager {
 
     /**
      * Finish the entire Technical Job Order.
-     * Enforces that ALL mandatory inspection items have passed with photos.
+     * Requires all mandatory inspection items to have a recorded result.
      */
     public static function finishJobOrder(
         PDO $pdo,
@@ -489,22 +548,27 @@ class TechnicalManager {
         string $userRole = 'technical',
         ?int $tookLonger = null
     ): array {
-        // Auto-complete any remaining technical tasks (oil_change, repair, inspection) once mandatory checklist items pass
-        $unpassedCount = (int)$pdo->query("SELECT COUNT(*) FROM inspection_checklists WHERE order_id = {$orderId} AND is_mandatory = 1 AND status != 'pass'")->fetchColumn();
-        if ($unpassedCount === 0) {
-            $pdo->prepare("UPDATE order_tasks SET status = 'completed', completed_at = COALESCE(completed_at, CURRENT_TIMESTAMP), updated_at = CURRENT_TIMESTAMP WHERE order_id = ? AND task_type IN ('oil_change', 'repair', 'inspection') AND status != 'completed'")->execute([$orderId]);
+        // 1. Require every technical task to be explicitly completed.
+        $pendingStmt = $pdo->prepare("SELECT title, lane FROM order_tasks WHERE order_id = ? AND status NOT IN ('completed', 'cancelled') AND task_type NOT IN ('wash', 'qc') ORDER BY sequence ASC, id ASC");
+        $pendingStmt->execute([$orderId]);
+        $pendingTasks = $pendingStmt->fetchAll(PDO::FETCH_ASSOC);
+        if ($pendingTasks) {
+            $taskNames = array_map(static function (array $task): string {
+                $name = trim((string)($task['title'] ?? 'Technical task'));
+                $lane = trim((string)($task['lane'] ?? ''));
+                return $lane !== '' ? "{$name} ({$lane})" : $name;
+            }, $pendingTasks);
+            throw new Exception('Cannot finish job. Complete these tasks first: ' . implode(', ', $taskNames) . '.');
         }
 
-        // 1. Mandatory Checklist Verification
-        $check = self::validateInspectionChecklist($pdo, $orderId);
-        if (!$check['passed']) {
-            throw new Exception($check['message']);
-        }
-
-        // 2. Verify all technical child tasks are completed (excluding pending wash and finishing pad QC tasks belonging to subsequent steps)
-        $pendingTasks = (int)$pdo->query("SELECT COUNT(*) FROM order_tasks WHERE order_id = {$orderId} AND status != 'completed' AND task_type NOT IN ('wash', 'qc')")->fetchColumn();
-        if ($pendingTasks > 0) {
-            throw new Exception("Cannot finish job: There are {$pendingTasks} unfinished technical tasks in progress. All tasks in both lanes must be finished first.");
+        // 2. Mandatory Checklist Verification
+        $inspectionRequired = $pdo->prepare("SELECT COUNT(*) FROM order_tasks WHERE order_id = ? AND task_type = 'inspection' AND status != 'cancelled'");
+        $inspectionRequired->execute([$orderId]);
+        if ((int)$inspectionRequired->fetchColumn() > 0) {
+            $check = self::validateInspectionChecklist($pdo, $orderId);
+            if (!$check['passed']) {
+                throw new Exception($check['message']);
+            }
         }
 
         // 3. Mark Order as Finished & Free Bay (hands over to wash queue if mixed)
@@ -513,9 +577,12 @@ class TechnicalManager {
             throw new Exception($finishRes['message'] ?? 'Could not complete job order.');
         }
 
-        // Clear pending parts flag and resolve pending parts requests on job finish
-        $pdo->prepare("UPDATE orders SET has_pending_parts_request = 0 WHERE id = ?")->execute([$orderId]);
-        $pdo->prepare("UPDATE parts_requests SET status = 'approved', reviewed_by_id = ?, reviewed_by_name = ?, reviewed_at = CURRENT_TIMESTAMP WHERE order_id = ? AND status = 'pending'")->execute([$userId, $userName, $orderId]);
+        // Pending requests remain under Stock Control review.
+        $pendingPartsStmt = $pdo->prepare("SELECT COUNT(*) FROM parts_requests WHERE order_id = ? AND status = 'pending'");
+        $pendingPartsStmt->execute([$orderId]);
+        $hasPendingParts = (int)$pendingPartsStmt->fetchColumn() > 0;
+        $pdo->prepare("UPDATE orders SET has_pending_parts_request = ? WHERE id = ?")
+            ->execute([$hasPendingParts ? 1 : 0, $orderId]);
 
         AuditLogger::log('JOB_ORDER_FINISHED', "Technician {$userName} finished Job Order on vehicle Order #{$orderId}. All mandatory checklist items verified.", 'order', (string)$orderId, $userId, $userName, $userRole);
 

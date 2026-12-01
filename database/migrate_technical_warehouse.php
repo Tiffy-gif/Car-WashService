@@ -61,7 +61,6 @@ function migrateTechnicalWarehouse(bool $force = false): bool {
         item_name VARCHAR(100) NOT NULL,
         status VARCHAR(20) NOT NULL DEFAULT 'pending', -- 'pending', 'pass', 'fail'
         measurement_value VARCHAR(50) DEFAULT NULL,
-        photo_url VARCHAR(255) DEFAULT NULL,
         is_mandatory TINYINT(1) NOT NULL DEFAULT 1,
         notes TEXT DEFAULT NULL,
         checked_by_id INT DEFAULT NULL,
