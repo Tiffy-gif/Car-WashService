@@ -509,6 +509,7 @@ $ACTION_PERMISSIONS = [
 
     // Orders & Sales
     'create_order' => ['pos.create_order'],
+    'get_active_service_visit' => ['pos.create_order', 'pos.access'],
     'mark_receipt_printed' => ['pos.create_order'],
     'ack_receipt_issued' => ['pos.create_order', 'pos.pay_order', 'pos.access'],
     'sync_order_status' => ['pos.pay_order', 'orders.change_status'],
@@ -535,6 +536,8 @@ $ACTION_PERMISSIONS = [
     'pass_qc' => ['bays.finish', 'pos.access', 'orders.change_status'],
     'qc_pass' => ['bays.finish', 'pos.access', 'orders.change_status'],
     'qc_fail' => ['bays.finish', 'pos.access', 'orders.change_status'],
+    'washer_step' => ['bays.finish', 'washer_jobs.update'],
+    'washer_handover_tech' => ['bays.finish', 'washer_jobs.update'],
     'move_queue_car' => ['bays.move_queue'],
     'queue_move_up' => ['bays.move_queue'],
     'get_wait_times' => ['bays.view', 'pos.access'],
@@ -1341,7 +1344,6 @@ if ($action === 'add_customer_vehicle') {
         echo json_encode(['success' => false, 'error' => 'Plate number is required']);
         exit;
     }
-
     if ($custName === '') {
         $custName = 'Guest (' . $plateNumber . ')';
     }
@@ -1486,7 +1488,57 @@ if ($action === 'process_crm_reminders' || $action === 'generate_reminders') {
 // 5. ACTION: create_order
 // Server-authoritative pricing, atomic transaction, stock check
 // ========================================================
+if ($action === 'get_active_service_visit') {
+    $plateNumber = trim((string)($inputData['plate_number'] ?? $_POST['plate_number'] ?? ''));
+    if ($plateNumber === '') {
+        http_response_code(400);
+        echo json_encode(['success' => false, 'error' => 'PLATE_REQUIRED', 'message' => 'Vehicle plate number is required.']);
+        exit;
+    }
+
+    BayManager::ensureTables($pdo);
+    $location = BayManager::findActivePlateLocation($pdo, $plateNumber);
+    if (!$location) {
+        echo json_encode(['success' => true, 'visit' => null]);
+        exit;
+    }
+
+    $orderStmt = $pdo->prepare("SELECT id, order_number, plate_number, customer_id, customer_name, payment_status, total_usd, total_khr, status FROM orders WHERE id = ? LIMIT 1");
+    $orderStmt->execute([(int)$location['order_id']]);
+    $order = $orderStmt->fetch(PDO::FETCH_ASSOC);
+    if (!$order || empty($order['customer_id'])) {
+        echo json_encode(['success' => true, 'visit' => null]);
+        exit;
+    }
+
+    $currentTask = null;
+    foreach (BayManager::getOrderTasksReadOnly($pdo, (int)$order['id'], $order) as $task) {
+        if (in_array($task['status'] ?? '', ['in_progress', 'waiting', 'ready_for_tech'], true)) {
+            $currentTask = $task;
+            break;
+        }
+    }
+    if ($location['type'] === 'bay') {
+        $bayStmt = $pdo->prepare("SELECT bay_name, bay_type FROM bays WHERE id = ? LIMIT 1");
+        $bayStmt->execute([(int)$location['bay_id']]);
+        $bayInfo = $bayStmt->fetch(PDO::FETCH_ASSOC) ?: [];
+        $location['bay_name'] = $bayInfo['bay_name'] ?? ('Bay ' . (int)$location['bay_number']);
+        $location['bay_type'] = $bayInfo['bay_type'] ?? 'wash';
+    }
+
+    echo json_encode([
+        'success' => true,
+        'visit' => [
+            'location' => $location,
+            'order' => $order,
+            'current_task' => $currentTask
+        ]
+    ]);
+    exit;
+}
+
 if ($action === 'create_order') {
+    BayManager::ensureTables($pdo);
     // 5A. Check Idempotency Key
     $idempotencyKey = $headers['X-Idempotency-Key'] ?? $headers['x-idempotency-key'] ?? ($inputData['idempotency_key'] ?? $_POST['idempotency_key'] ?? null);
 
@@ -1502,6 +1554,13 @@ if ($action === 'create_order') {
                 'message' => 'Order already recorded previously (Idempotent replay)',
                 'order' => $dup
             ]);
+            exit;
+        }
+        $addonDupStmt = $pdo->prepare("SELECT o.id, o.order_number, o.status, o.payment_status, o.total_usd, o.total_khr, o.created_at FROM order_addon_requests ar JOIN orders o ON o.id = ar.order_id WHERE ar.idempotency_key = ? LIMIT 1");
+        $addonDupStmt->execute([$idempotencyKey]);
+        $addonDup = $addonDupStmt->fetch(PDO::FETCH_ASSOC);
+        if ($addonDup) {
+            echo json_encode(['success' => true, 'is_duplicate' => true, 'message' => 'Visit service was already recorded.', 'order' => $addonDup]);
             exit;
         }
     }
@@ -1606,6 +1665,7 @@ if ($action === 'create_order') {
         echo json_encode(['success' => false, 'error' => 'Plate number is required']);
         exit;
     }
+    $visitAddToOrderId = max(0, (int)($inputData['visit_add_to_order_id'] ?? $_POST['visit_add_to_order_id'] ?? 0));
 
     $validVehicleTypes = ['motorbike', 'small_car', 'suv_pickup', 'van_truck'];
     if (!in_array($vehicleType, $validVehicleTypes, true)) {
@@ -1975,15 +2035,20 @@ if ($action === 'create_order') {
         }
     }
 
+    // Ensure visit-link schema is ready before beginning the order transaction.
+    BayManager::ensureTables($pdo);
+
     // BEGIN ATOMIC TRANSACTION
     $pdo->beginTransaction();
     try {
+        $activeVisitLocation = null;
+        $visitCurrentTaskType = null;
         // Orders containing services enter the live workflow queue immediately.
         // Serialize that admission with bay assignments and reject duplicate plates.
         if ($containsService) {
             BayManager::lockCarPlacementState($pdo);
             $existingLocation = BayManager::findActivePlateLocation($pdo, $plateNumber);
-            if ($existingLocation) {
+            if ($existingLocation && $visitAddToOrderId !== (int)$existingLocation['order_id']) {
                 $pdo->rollBack();
                 http_response_code(409);
                 echo json_encode([
@@ -1994,6 +2059,34 @@ if ($action === 'create_order') {
                 ]);
                 exit;
             }
+            if (!$existingLocation && $visitAddToOrderId > 0) {
+                throw new RuntimeException('This vehicle is no longer in an active bay or queue. Refresh the POS and try again.');
+            }
+            if ($existingLocation) {
+                $activeVisitLocation = $existingLocation;
+                $visitOrderStmt = $pdo->prepare("SELECT id, order_number, plate_number, customer_id, payment_status, subtotal_usd, discount_usd, points_redeemed, points_discount_usd, total_usd, total_khr, status FROM orders WHERE id = ? FOR UPDATE");
+                $visitOrderStmt->execute([$visitAddToOrderId]);
+                $activeVisitOrder = $visitOrderStmt->fetch(PDO::FETCH_ASSOC);
+                if (!$activeVisitOrder || (int)($activeVisitOrder['customer_id'] ?? 0) !== (int)$customerId ||
+                    BayManager::normalizePlateNumber((string)$activeVisitOrder['plate_number']) !== BayManager::normalizePlateNumber($plateNumber)) {
+                    throw new RuntimeException('The selected customer or plate does not match the active vehicle visit.');
+                }
+                $visitTasks = BayManager::getOrderTasksReadOnly($pdo, $visitAddToOrderId, $activeVisitOrder);
+                foreach ($visitTasks as $visitTask) {
+                    if (in_array($visitTask['status'] ?? '', ['in_progress', 'waiting', 'ready_for_tech'], true)) {
+                        $visitCurrentTaskType = (string)$visitTask['task_type'];
+                        break;
+                    }
+                }
+                if ($existingLocation['type'] === 'bay') {
+                    $visitBayStmt = $pdo->prepare("SELECT bay_type FROM bays WHERE id = ? FOR UPDATE");
+                    $visitBayStmt->execute([(int)$existingLocation['bay_id']]);
+                    $visitBayType = (string)$visitBayStmt->fetchColumn();
+                    $visitCurrentTaskType = ($visitBayType === 'oil_change') ? 'oil_change' : 'wash';
+                }
+            }
+        } elseif ($visitAddToOrderId > 0) {
+            throw new RuntimeException('A visit add-on must include at least one service.');
         }
 
         // Aggregate product quantities to verify stock
@@ -2048,7 +2141,7 @@ if ($action === 'create_order') {
         // Prepared statements for price lookup
         $svcPriceStmt = $pdo->prepare("SELECT price_usd FROM service_prices WHERE service_id = ? AND vehicle_type = ?");
         $svcFallbackStmt = $pdo->prepare("SELECT price_usd FROM service_prices WHERE service_id = ? LIMIT 1");
-        $svcInfoStmt = $pdo->prepare("SELECT name_en, category FROM services WHERE id = ?");
+        $svcInfoStmt = $pdo->prepare("SELECT name_en, category, base_duration_minutes AS duration_min FROM services WHERE id = ?");
         $prodInfoStmt = $pdo->prepare("SELECT name_en, category, price_usd, stock_qty FROM products WHERE id = ?");
 
         foreach ($items as $it) {
@@ -2059,6 +2152,8 @@ if ($action === 'create_order') {
 
             $unitPriceUsd = 0.00;
             $itemName = $it['name'] ?? 'Item';
+            $serviceCategory = '';
+            $serviceDurationMinutes = 0;
 
             if (in_array($type, ['service', 'repair'], true) && $sId) {
                 $svcPriceStmt->execute([$sId, $vehicleType]);
@@ -2075,6 +2170,8 @@ if ($action === 'create_order') {
                 $svcInfo = $svcInfoStmt->fetch();
                 if ($svcInfo) {
                     $itemName = $svcInfo['name_en'];
+                    $serviceCategory = strtolower(trim((string)($svcInfo['category'] ?? '')));
+                    $serviceDurationMinutes = max(0, (int)($svcInfo['duration_min'] ?? 0));
                 }
 
                 // Check for included Member Benefit (Requirement 1: Included services show at no charge automatically)
@@ -2189,12 +2286,40 @@ if ($action === 'create_order') {
                 'product_id' => $pId,
                 'type' => $type,
                 'name' => $itemName,
+                'service_category' => $serviceCategory,
+                'duration_minutes' => $serviceDurationMinutes,
                 'unit_price_usd' => $unitPriceUsd,
                 'price_usd' => $unitPriceUsd,
                 'line_total_usd' => $lineTotalUsd,
                 'price_khr' => (int)round($unitPriceUsd * get_exchange_rate()),
                 'qty' => $qty
             ];
+        }
+
+        $visitWorkflowMode = null;
+        $visitAddonTaskType = null;
+        $visitAddonTaskTypes = [];
+        $visitAddonDurationMinutes = 0;
+        if ($visitAddToOrderId > 0) {
+            $visitServiceTaskTypes = [];
+            foreach ($preparedItems as $preparedItem) {
+                if (!in_array($preparedItem['type'], ['service', 'repair'], true)) continue;
+                $category = $preparedItem['service_category'];
+                $name = strtolower($preparedItem['name']);
+                $technical = in_array($category, ['repair', 'maintenance', 'care'], true) ||
+                    preg_match('/oil|filter|repair|mechanic|maintenance|tire|tyre|wheel\s*balance/', $name) === 1;
+                $visitServiceTaskTypes[] = $technical ? 'oil_change' : 'wash';
+                $visitAddonDurationMinutes += (int)$preparedItem['duration_minutes'];
+            }
+            $visitServiceTaskTypes = array_values(array_unique($visitServiceTaskTypes));
+            $visitAddonTaskTypes = $visitServiceTaskTypes;
+            if (!$visitServiceTaskTypes) {
+                throw new RuntimeException('Add at least one service to the active visit.');
+            }
+            $visitAddonTaskType = count($visitServiceTaskTypes) === 1 ? $visitServiceTaskTypes[0] : null;
+            $visitWorkflowMode = ($visitAddonTaskType && $visitAddonTaskType === $visitCurrentTaskType)
+                ? 'same_bay'
+                : 'next';
         }
 
         // Validate manual discount: cannot be negative and cannot exceed subtotal
@@ -2261,6 +2386,28 @@ if ($action === 'create_order') {
         if ($totalDiscountUsd > $subtotalUsd) {
             $totalDiscountUsd = $subtotalUsd;
         }
+        $appendToUnpaidVisit = $visitAddToOrderId > 0 &&
+            strtolower((string)($activeVisitOrder['payment_status'] ?? '')) === 'unpaid';
+        $pointsRedeemedThisRequest = $actualPointsRedeemed;
+        $pointsDiscountThisRequest = $pointsDiscountUsd;
+        if ($appendToUnpaidVisit && (int)($activeVisitOrder['points_redeemed'] ?? 0) > 0 && $pointsRedeemedThisRequest > 0) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            http_response_code(422);
+            echo json_encode([
+                'success' => false,
+                'error' => 'VISIT_POINTS_ALREADY_REDEEMED',
+                'message' => 'This unpaid visit already used loyalty points. Remove the new points redemption and try again.'
+            ]);
+            exit;
+        }
+        if ($appendToUnpaidVisit) {
+            $subtotalUsd = round($subtotalUsd + (float)$activeVisitOrder['subtotal_usd'], 2);
+            $totalDiscountUsd = round($totalDiscountUsd + (float)$activeVisitOrder['discount_usd'], 2);
+            $actualPointsRedeemed += (int)$activeVisitOrder['points_redeemed'];
+            $pointsDiscountUsd = round($pointsDiscountUsd + (float)$activeVisitOrder['points_discount_usd'], 2);
+        }
         $totalUsd = max(0.00, round($subtotalUsd - $totalDiscountUsd, 2));
         $totalKhr = (int)round($totalUsd * get_exchange_rate());
 
@@ -2300,12 +2447,14 @@ if ($action === 'create_order') {
             $changeKhr = 0;
         }
 
-        // Generate Order Number
+        // Generate an order number unless adding to an existing unpaid visit.
         $todayPrefix = 'ORD-' . date('ymd') . '-';
         $seqStmt = $pdo->prepare("SELECT COUNT(*) FROM orders WHERE order_number LIKE ?");
         $seqStmt->execute([$todayPrefix . '%']);
         $seqCount = (int)$seqStmt->fetchColumn() + 1;
-        $orderNumber = $todayPrefix . str_pad((string)$seqCount, 3, '0', STR_PAD_LEFT);
+        $orderNumber = $appendToUnpaidVisit
+            ? (string)$activeVisitOrder['order_number']
+            : $todayPrefix . str_pad((string)$seqCount, 3, '0', STR_PAD_LEFT);
 
         $startedAt = ($status === 'washing') ? date('Y-m-d H:i:s') : null;
         $finishedAt = ($status === 'finished') ? date('Y-m-d H:i:s') : null;
@@ -2346,6 +2495,23 @@ if ($action === 'create_order') {
             $paidAt = null;
         }
 
+        $receiptIssuedVal = ($paymentStatus === 'paid') ? ($paidAt ?: date('Y-m-d H:i:s')) : null;
+        if ($appendToUnpaidVisit) {
+            $orderId = $visitAddToOrderId;
+            $existingOperationalStatus = (string)$activeVisitOrder['status'];
+            $pdo->prepare("UPDATE orders SET subtotal_usd = ?, discount_usd = ?, points_redeemed = ?, points_discount_usd = ?, total_usd = ?, total_khr = ?, payment_method = ?, payment_status = ?, amount_tendered_usd = ?, amount_tendered_khr = ?, change_usd = ?, change_khr = ?, shift_id = COALESCE(?, shift_id), exchange_rate = ?, payment_ref = ?, cashier_id = ?, paid_at = ?, receipt_issued_at = ?, status = ? WHERE id = ?")
+                ->execute([
+                    $subtotalUsd, $totalDiscountUsd, $actualPointsRedeemed, $pointsDiscountUsd,
+                    $totalUsd, $totalKhr, $paymentMethod, $paymentStatus, $tenderedUsd, $tenderedKhr,
+                    $changeUsd, $changeKhr, $activeShiftIdVal, $exchangeRate, $paymentRef,
+                    ($orderCreatedBy ?: $verifiedUserId), $paidAt, $receiptIssuedVal,
+                    $existingOperationalStatus, $orderId
+                ]);
+            if ($idempotencyKey) {
+                $pdo->prepare("INSERT INTO order_addon_requests (idempotency_key, order_id) VALUES (?, ?)")
+                    ->execute([$idempotencyKey, $orderId]);
+            }
+        } else {
         // Insert Order
         $insOrder = $pdo->prepare("
             INSERT INTO orders (
@@ -2373,8 +2539,6 @@ if ($action === 'create_order') {
             )
         ");
 
-        $receiptIssuedVal = ($paymentStatus === 'paid') ? ($paidAt ?: date('Y-m-d H:i:s')) : null;
-
         $insOrder->execute([
             $orderNumber, $idempotencyKey, $device['id'], $device['device_name'],
             $customerId, $vehicleId, $customerName, ($customerPhone !== '' ? $customerPhone : null), $plateNumber, $vehicleType,
@@ -2388,6 +2552,7 @@ if ($action === 'create_order') {
             $receiptIssuedVal
         ]);
         $orderId = (int)$pdo->lastInsertId();
+        }
 
         // Audit-log order creation with created_by and synced_by
         if (class_exists('AuditLogger')) {
@@ -2549,15 +2714,49 @@ if ($action === 'create_order') {
         }
 
         // Deduct points immediately if redeemed (inside atomic transaction)
-        if ($customerId && $actualPointsRedeemed > 0) {
-            $redRes = Loyalty::redeemPoints($pdo, $customerId, $orderId, $actualPointsRedeemed, $pointsDiscountUsd, $staffUserId);
+        if ($customerId && $pointsRedeemedThisRequest > 0) {
+            $redRes = Loyalty::redeemPoints($pdo, $customerId, $orderId, $pointsRedeemedThisRequest, $pointsDiscountThisRequest, $staffUserId);
             if (!$redRes['success']) {
                 throw new Exception($redRes['error'] ?? "Failed to redeem loyalty points.");
             }
         }
 
-        // Create initial tasks at order creation lifecycle event (prevents queue read DB writes)
-        BayManager::ensureOrderTasks($pdo, $orderId);
+        // Create/extend the service workflow within the same atomic order transaction.
+        $orderTasks = BayManager::ensureOrderTasks($pdo, $orderId);
+        if ($visitAddToOrderId > 0) {
+            $now = date('Y-m-d H:i:s');
+            if ($appendToUnpaidVisit) {
+                // Services matching the current bay are part of the active job. Different-bay
+                // work is appended as a prerequisite task so it cannot enter a second queue.
+                if ($visitWorkflowMode === 'same_bay') {
+                    $pdo->prepare("UPDATE orders SET estimated_duration_minutes = COALESCE(estimated_duration_minutes, 0) + ? WHERE id = ?")
+                        ->execute([$visitAddonDurationMinutes, $orderId]);
+                } else {
+                    $maxSequenceStmt = $pdo->prepare("SELECT COALESCE(MAX(sequence), 0) FROM order_tasks WHERE order_id = ?");
+                    $maxSequenceStmt->execute([$orderId]);
+                    $sequence = (int)$maxSequenceStmt->fetchColumn();
+                    $insertTask = $pdo->prepare("INSERT INTO order_tasks (order_id, task_type, title, sequence, status, created_at, updated_at) VALUES (?, ?, ?, ?, 'pending_prereq', ?, ?)");
+                    foreach ($visitAddonTaskTypes as $taskType) {
+                        $sequence++;
+                        $title = $taskType === 'oil_change' ? 'Engine Oil Change & Technical Service' : 'Additional Car Wash Service';
+                        $insertTask->execute([$orderId, $taskType, $title, $sequence, $now, $now]);
+                        if ($taskType === 'wash') {
+                            $sequence++;
+                            $insertTask->execute([$orderId, 'qc', 'Finishing Pad Quality Control (QC)', $sequence, $now, $now]);
+                        }
+                    }
+                }
+            } else {
+                // A paid visit add-on has its own receipt/order, but remains a deferred child
+                // of the active visit until the current bay job is complete.
+                $pdo->prepare("INSERT INTO order_visit_addons (parent_order_id, addon_order_id, workflow_mode, duration_minutes) VALUES (?, ?, ?, ?)")
+                    ->execute([$visitAddToOrderId, $orderId, $visitWorkflowMode ?: 'next', $visitAddonDurationMinutes]);
+                $pdo->prepare("UPDATE orders SET status = 'addon_pending', bay_id = NULL WHERE id = ?")
+                    ->execute([$orderId]);
+                $pdo->prepare("UPDATE order_tasks SET status = 'pending_prereq', bay_id = NULL, updated_at = ? WHERE order_id = ? AND status NOT IN ('completed', 'cancelled')")
+                    ->execute([$now, $orderId]);
+            }
+        }
 
         // ALL operations successful -> Commit
         $pdo->commit();
@@ -3402,7 +3601,9 @@ if ($action === 'assign_bay' || $action === 'assign_car_to_bay') {
 // Frees the bay and marks order "Ready to pay"
 // ========================================================
 if ($action === 'finish_car' || $action === 'finish_job' || $action === 'finish_bay') {
-    $staffId = (int)($inputData['staff_id'] ?? $_POST['staff_id'] ?? $inputData['user_id'] ?? $_POST['user_id'] ?? 0);
+    // POS API intentionally strips client-controlled staff IDs. Attribute the
+    // completion to the authenticated staff session instead.
+    $staffId = (int)($sessionUser['id'] ?? 0);
     $stfUser = BayManager::getRealStaffUser($pdo, $staffId);
 
     if (!$stfUser) {
@@ -3438,6 +3639,36 @@ if ($action === 'finish_car' || $action === 'finish_job' || $action === 'finish_
     $reason = trim((string)($inputData['reason'] ?? $_POST['reason'] ?? ''));
 
     $res = BayManager::finishCar($pdo, $bayId, $orderId, $stfUser['id'], $stfUser['full_name'], $stfUser['effective_role'], $tookLonger, $reason);
+    // Cashier's "Complete Wash & QC" action represents the full handoff. The
+    // washer action still sends the vehicle to the dedicated QC queue, while a
+    // cashier completion immediately records the QC sign-off and frees the bay.
+    if (!empty($res['success']) && !empty($res['to_qc']) && in_array($stfUser['effective_role'], ['cashier', 'manager', 'owner'], true)) {
+        $qcResult = BayManager::passQc(
+            $pdo,
+            $orderId,
+            (int)$stfUser['id'],
+            (string)$stfUser['full_name'],
+            (string)$stfUser['effective_role'],
+            [],
+            'Wash and QC completed by cashier.'
+        );
+        if (!empty($qcResult['success'])) {
+            $res = array_merge($res, $qcResult, [
+                'success' => true,
+                'is_handshake' => false,
+                'to_qc' => false,
+                'order_status' => $qcResult['status'] ?? 'finished',
+                'completed_by' => $stfUser['full_name'],
+                'message' => $qcResult['message'] ?? 'Wash and QC completed. Vehicle is ready for pickup.'
+            ]);
+        } else {
+            $res = array_merge($res, [
+                'success' => false,
+                'error' => $qcResult['error'] ?? 'QC_COMPLETION_FAILED',
+                'message' => $qcResult['message'] ?? 'Wash finished, but QC sign-off failed. Refresh the queue and complete QC.'
+            ]);
+        }
+    }
     if (!$res['success']) {
         $err = $res['error'] ?? '';
         if (in_array($err, ['BAY_ORDER_MISMATCH', 'BAY_ALREADY_FREE', 'ORDER_ALREADY_COMPLETED', 'CONCURRENT_MODIFICATION'], true)) {
@@ -5294,8 +5525,14 @@ if ($action === 'approve_bank_transfer') {
 // 31. ACTION: get_washer_jobs
 // ========================================================
 if ($action === 'get_washer_jobs') {
-    $staffId = (int)($inputData['staff_id'] ?? $_GET['staff_id'] ?? $inputData['user_id'] ?? $_GET['user_id'] ?? 0);
-    $stfUser = BayManager::getRealStaffUser($pdo, $staffId);
+    $authenticatedWasher = BayManager::getRealStaffUser($pdo, (int)($sessionUser['id'] ?? 0));
+    if (!$authenticatedWasher || strtolower((string)($authenticatedWasher['effective_role'] ?? '')) !== 'washer') {
+        http_response_code(403);
+        echo json_encode(['success' => false, 'error' => 'WASHER_ROLE_REQUIRED', 'message' => 'Only a Washer can access the Washer Command Center.']);
+        exit;
+    }
+    // Never trust a client-supplied staff ID for the washer's own screen data.
+    $stfUser = $authenticatedWasher;
 
     $allBays = BayManager::getAllBays($pdo);
     $washBays = array_values(array_filter($allBays, fn($b) => $b['bay_type'] === 'wash'));
@@ -5360,6 +5597,38 @@ if ($action === 'get_washer_jobs') {
         'jobs_count' => (int)$todayEarn['jobs_count'],
         'synced_at' => date('Y-m-d H:i:s')
     ]);
+    exit;
+}
+
+// ========================================================
+// Washer workflow actions: authenticated Washer only
+// ========================================================
+if ($action === 'washer_step' || $action === 'washer_handover_tech') {
+    $actor = BayManager::getRealStaffUser($pdo, (int)($sessionUser['id'] ?? 0));
+    if (!$actor || strtolower((string)($actor['effective_role'] ?? $actor['role'] ?? '')) !== 'washer') {
+        http_response_code(403);
+        echo json_encode(['success' => false, 'error' => 'WASHER_ROLE_REQUIRED', 'message' => 'An active Washer account is required.']);
+        exit;
+    }
+
+    $bayId = (int)($inputData['bay_id'] ?? 0);
+    $orderId = (int)($inputData['order_id'] ?? 0);
+    $actorId = (int)$actor['id'];
+    $actorName = (string)($actor['full_name'] ?? $actor['username'] ?? 'Washer');
+    $actorRole = 'washer';
+    if ($bayId <= 0 || $orderId <= 0) {
+        http_response_code(422);
+        echo json_encode(['success' => false, 'error' => 'INVALID_WASH_JOB', 'message' => 'A valid bay and order are required.']);
+        exit;
+    }
+
+    if ($action === 'washer_step') {
+        $result = BayManager::updateWasherStep($pdo, $bayId, $orderId, (string)($inputData['operation'] ?? ''), $actorId, $actorName, $actorRole);
+    } else {
+        $result = BayManager::handoverWasherJobToTech($pdo, $bayId, $orderId, $actorId, $actorName, $actorRole);
+    }
+    if (empty($result['success'])) http_response_code(409);
+    echo json_encode($result);
     exit;
 }
 

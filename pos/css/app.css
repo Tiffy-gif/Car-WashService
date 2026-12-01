@@ -14912,6 +14912,16 @@ body {
   text-overflow: ellipsis;
 }
 
+.vehicle-service-next {
+  margin-top: 2px;
+  color: #b45309;
+  font-size: 0.72rem;
+  font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .timer-box {
   flex-shrink: 0;
   text-align: right;
@@ -24600,6 +24610,64 @@ body.pos-vk-dragging * {
   background: rgba(249, 115, 22, 0.15) !important;
   border-color: rgba(249, 115, 22, 0.35) !important;
   color: #fb923c !important;
+}
+
+/* Tablet-friendly washer workflow controls */
+.washer-primary-action {
+  min-height: 54px;
+  font-size: 1rem;
+  touch-action: manipulation;
+}
+
+.vehicle-order-number {
+  margin-top: 2px;
+  color: #64748b;
+  font-size: 0.75rem;
+  line-height: 1.25;
+}
+
+.washer-undo-action {
+  flex: 0 0 48px;
+  width: 48px;
+  height: 48px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--border, #dbe4ef);
+  border-radius: 10px;
+  background: #fff;
+  color: #52647d;
+  font-size: 1rem;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+.washer-undo-action:hover:not(:disabled) {
+  background: #f1f5f9;
+  color: #0f172a;
+}
+
+.washer-undo-action:disabled,
+.washer-primary-action:disabled {
+  cursor: wait;
+  opacity: 0.65;
+}
+
+.washer-primary-action[aria-busy="true"] {
+  pointer-events: none;
+}
+
+@media (pointer: coarse) {
+  .washer-primary-action {
+    min-height: 60px;
+    font-size: 1.05rem;
+  }
+
+  .washer-undo-action {
+    width: 54px;
+    height: 54px;
+    flex-basis: 54px;
+  }
 }
 
 

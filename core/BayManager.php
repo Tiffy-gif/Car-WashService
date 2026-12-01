@@ -73,10 +73,41 @@ class BayManager {
             assigned_user_id INT DEFAULT NULL,
             started_at DATETIME DEFAULT NULL,
             completed_at DATETIME DEFAULT NULL,
+            completed_by_user_id INT DEFAULT NULL,
             took_longer_than_expected TINYINT(1) DEFAULT NULL,
+            wash_step TINYINT NOT NULL DEFAULT 0,
             notes TEXT DEFAULT NULL,
             created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
             updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        ) {$charsetEngine}");
+
+        // Service orders added during an active vehicle visit are linked instead
+        // of being admitted as a second independent bay job.
+        $pdo->exec("CREATE TABLE IF NOT EXISTS order_visit_addons (
+            id {$autoInc},
+            parent_order_id INT NOT NULL,
+            addon_order_id INT NOT NULL UNIQUE,
+            workflow_mode VARCHAR(20) NOT NULL DEFAULT 'next',
+            duration_minutes INT NOT NULL DEFAULT 0,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        ) {$charsetEngine}");
+        // Upgrade installations where this table predates duration tracking.
+        if ($isSqlite) {
+            $visitAddonColumns = array_column($pdo->query('PRAGMA table_info(order_visit_addons)')->fetchAll(PDO::FETCH_ASSOC), 'name');
+        } else {
+            $visitAddonColumns = $pdo->query('SHOW COLUMNS FROM order_visit_addons')->fetchAll(PDO::FETCH_COLUMN);
+        }
+        if (!in_array('workflow_mode', $visitAddonColumns, true)) {
+            $pdo->exec("ALTER TABLE order_visit_addons ADD COLUMN workflow_mode VARCHAR(20) NOT NULL DEFAULT 'next'");
+        }
+        if (!in_array('duration_minutes', $visitAddonColumns, true)) {
+            $pdo->exec('ALTER TABLE order_visit_addons ADD COLUMN duration_minutes INT NOT NULL DEFAULT 0');
+        }
+        $pdo->exec("CREATE TABLE IF NOT EXISTS order_addon_requests (
+            id {$autoInc},
+            idempotency_key VARCHAR(100) NOT NULL UNIQUE,
+            order_id INT NOT NULL,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP
         ) {$charsetEngine}");
 
         // 3b. Inspection Checklists Table (Safety and Finishing Pad QC)
@@ -120,6 +151,12 @@ class BayManager {
             if (!in_array('parts_status', $taskCols, true)) {
                 $pdo->exec("ALTER TABLE order_tasks ADD COLUMN parts_status VARCHAR(50) DEFAULT 'none'");
             }
+            if (!in_array('wash_step', $taskCols, true)) {
+                $pdo->exec("ALTER TABLE order_tasks ADD COLUMN wash_step TINYINT NOT NULL DEFAULT 0");
+            }
+            if (!in_array('completed_by_user_id', $taskCols, true)) {
+                $pdo->exec("ALTER TABLE order_tasks ADD COLUMN completed_by_user_id INT DEFAULT NULL");
+            }
         } else {
             $tInfo = $pdo->query("PRAGMA table_info(bays)")->fetchAll(PDO::FETCH_ASSOC);
             $existing = array_column($tInfo, 'name');
@@ -143,6 +180,12 @@ class BayManager {
             if (!in_array('parts_status', $existingTaskCols, true)) {
                 $pdo->exec("ALTER TABLE order_tasks ADD COLUMN parts_status VARCHAR(50) DEFAULT 'none'");
             }
+            if (!in_array('wash_step', $existingTaskCols, true)) {
+                $pdo->exec("ALTER TABLE order_tasks ADD COLUMN wash_step TINYINT NOT NULL DEFAULT 0");
+            }
+            if (!in_array('completed_by_user_id', $existingTaskCols, true)) {
+                $pdo->exec("ALTER TABLE order_tasks ADD COLUMN completed_by_user_id INT DEFAULT NULL");
+            }
         }
 
         // 5. Ensure columns on orders table
@@ -150,6 +193,9 @@ class BayManager {
             $cols = $pdo->query("SHOW COLUMNS FROM orders")->fetchAll(PDO::FETCH_COLUMN);
             if (!in_array('bay_id', $cols, true)) {
                 $pdo->exec("ALTER TABLE orders ADD COLUMN bay_id INT DEFAULT NULL AFTER pos_device_name");
+            }
+            if (!in_array('estimated_duration_minutes', $cols, true)) {
+                $pdo->exec("ALTER TABLE orders ADD COLUMN estimated_duration_minutes INT DEFAULT NULL AFTER vehicle_type");
             }
             if (!in_array('arrived_at', $cols, true)) {
                 $pdo->exec("ALTER TABLE orders ADD COLUMN arrived_at DATETIME DEFAULT NULL AFTER repair_notes");
@@ -183,6 +229,9 @@ class BayManager {
             $existingCols = array_column($tableInfo, 'name');
             if (!in_array('bay_id', $existingCols, true)) {
                 $pdo->exec("ALTER TABLE orders ADD COLUMN bay_id INT DEFAULT NULL");
+            }
+            if (!in_array('estimated_duration_minutes', $existingCols, true)) {
+                $pdo->exec("ALTER TABLE orders ADD COLUMN estimated_duration_minutes INT DEFAULT NULL");
             }
             if (!in_array('arrived_at', $existingCols, true)) {
                 $pdo->exec("ALTER TABLE orders ADD COLUMN arrived_at DATETIME DEFAULT NULL");
@@ -255,11 +304,18 @@ class BayManager {
         $sql = "
             SELECT b.*,
                    o.id as order_id, o.order_number, o.plate_number, o.vehicle_type,
-                   o.customer_name, o.customer_phone, o.status as order_status,
-                   o.started_at, o.repair_status, o.is_mixed,
+                   COALESCE(
+                       CASE WHEN LOWER(TRIM(COALESCE(o.customer_name, ''))) IN ('', 'walk-in', 'walk in', 'walk-in guest', 'walk in guest', 'guest') THEN NULL ELSE NULLIF(TRIM(o.customer_name), '') END,
+                       NULLIF(c.name, ''),
+                       'Registered Customer'
+                   ) as display_customer_name,
+                   o.customer_phone, o.status as order_status,
+                   o.started_at, o.repair_status, o.is_mixed, o.estimated_duration_minutes,
+                   (SELECT ot.wash_step FROM order_tasks ot WHERE ot.order_id = o.id AND ot.task_type = 'wash' ORDER BY ot.sequence, ot.id LIMIT 1) AS wash_step,
                    {$groupConcat} as service_names
             FROM bays b
             LEFT JOIN orders o ON b.current_order_id = o.id
+            LEFT JOIN customers c ON o.customer_id = c.id
             LEFT JOIN order_items oi ON o.id = oi.order_id
             GROUP BY b.id
             ORDER BY b.sort_order ASC, b.id ASC
@@ -298,15 +354,47 @@ class BayManager {
                     'order_number' => $r['order_number'],
                     'plate_number' => $r['plate_number'],
                     'vehicle_type' => $r['vehicle_type'],
-                    'customer_name' => $r['customer_name'] ?? 'Guest',
+                    'customer_name' => $r['display_customer_name'] ?? 'Registered Customer',
                     'customer_phone' => $r['customer_phone'] ?? '',
                     'service_names' => $r['service_names'] ?? '',
                     'order_status' => $r['order_status'],
                     'occupied_at' => $r['occupied_at'],
                     'started_at' => $r['started_at'],
                     'duration_minutes' => $durationMinutes,
-                    'is_mixed' => (int)($r['is_mixed'] ?? 0)
+                    'is_mixed' => (int)($r['is_mixed'] ?? 0),
+                    'wash_step' => (int)($r['wash_step'] ?? 0)
                 ];
+
+                $addonGroupConcat = $isSqlite ? "GROUP_CONCAT(DISTINCT oi.service_name)" : "GROUP_CONCAT(DISTINCT oi.service_name SEPARATOR ', ')";
+                $addonStmt = $pdo->prepare("SELECT COALESCE({$addonGroupConcat}, '') FROM order_visit_addons va JOIN order_items oi ON oi.order_id = va.addon_order_id WHERE va.parent_order_id = ? AND va.workflow_mode = 'same_bay' AND oi.item_type IN ('service', 'repair') AND va.addon_order_id IN (SELECT id FROM orders WHERE status NOT IN ('cancelled', 'finished', 'paid'))");
+                $addonStmt->execute([(int)$r['order_id']]);
+                $sameBayNames = trim((string)$addonStmt->fetchColumn());
+                if ($sameBayNames !== '') {
+                    $currentCar['service_names'] = trim((string)$currentCar['service_names'] . ', ' . $sameBayNames, ', ');
+                }
+
+                $visitParentStmt = $pdo->prepare("SELECT parent_order_id FROM order_visit_addons WHERE addon_order_id = ? LIMIT 1");
+                $nextStmt = $pdo->prepare("SELECT oi.service_name FROM order_visit_addons va JOIN orders ao ON ao.id = va.addon_order_id JOIN order_items oi ON oi.order_id = ao.id JOIN order_tasks ot ON ot.order_id = ao.id AND ot.task_type = 'oil_change' AND ot.status NOT IN ('completed', 'cancelled') WHERE va.parent_order_id = ? AND va.addon_order_id <> ? AND va.workflow_mode = 'next' AND ao.status = 'addon_pending' AND oi.item_type IN ('service', 'repair') ORDER BY va.id, oi.id LIMIT 1");
+                $visitParentId = (int)$r['order_id'];
+                $visitedVisitParents = [];
+                $currentCar['next_service_name'] = null;
+                while ($visitParentId > 0 && !isset($visitedVisitParents[$visitParentId])) {
+                    $visitedVisitParents[$visitParentId] = true;
+                    $nextStmt->execute([$visitParentId, (int)$r['order_id']]);
+                    $currentCar['next_service_name'] = $nextStmt->fetchColumn() ?: null;
+                    if ($currentCar['next_service_name']) break;
+                    $visitParentStmt->execute([$visitParentId]);
+                    $visitParentId = (int)$visitParentStmt->fetchColumn();
+                }
+                if (!$currentCar['next_service_name']) {
+                    $pendingTaskStmt = $pdo->prepare("SELECT COALESCE((SELECT oi.service_name FROM order_items oi LEFT JOIN services s ON oi.service_id = s.id WHERE oi.order_id = ? AND oi.item_type IN ('service', 'repair') AND (s.category IN ('repair', 'maintenance', 'care') OR LOWER(oi.service_name) LIKE '%oil%' OR LOWER(oi.service_name) LIKE '%tire%' OR LOWER(oi.service_name) LIKE '%tyre%' OR LOWER(oi.service_name) LIKE '%wheel balance%') ORDER BY oi.id LIMIT 1), (SELECT title FROM order_tasks WHERE order_id = ? AND task_type IN ('wash', 'oil_change') AND status = 'pending_prereq' ORDER BY sequence, id LIMIT 1))");
+                    $pendingTaskStmt->execute([(int)$r['order_id'], (int)$r['order_id']]);
+                    $currentCar['next_service_name'] = $pendingTaskStmt->fetchColumn() ?: null;
+                }
+
+                $durationStmt = $pdo->prepare("SELECT COALESCE(SUM(va.duration_minutes), 0) FROM order_visit_addons va JOIN orders ao ON ao.id = va.addon_order_id WHERE va.parent_order_id = ? AND va.workflow_mode = 'same_bay' AND ao.status NOT IN ('cancelled', 'finished', 'paid')");
+                $durationStmt->execute([(int)$r['order_id']]);
+                $currentCar['target_duration_minutes'] = max(1, (int)($r['estimated_duration_minutes'] ?? 0) + (int)$durationStmt->fetchColumn());
             }
 
             $skillTag = $r['skill_tag'] ?? ($r['bay_type'] === 'oil_change' ? 'oil_only' : 'wash_only');
@@ -368,6 +456,9 @@ class BayManager {
             WHERE oi.order_id = ? AND (
                 s.category IN ('repair', 'maintenance', 'care')
                 OR p.category IN ('engine_oil', 'oil_filter', 'fluid', 'spare_part')
+                OR LOWER(oi.service_name) LIKE '%tire%'
+                OR LOWER(oi.service_name) LIKE '%tyre%'
+                OR LOWER(oi.service_name) LIKE '%wheel balance%'
             )
         ");
         $catCheck->execute([$orderId]);
@@ -581,7 +672,8 @@ class BayManager {
                     }
                     if ($sc === 'repair' || $sc === 'maintenance' || $sc === 'care' ||
                         in_array($pc, ['engine_oil', 'oil_filter', 'fluid', 'spare_part'], true) ||
-                        str_contains($name, 'oil') || str_contains($name, 'filter') || str_contains($name, 'repair')) {
+                        str_contains($name, 'oil') || str_contains($name, 'filter') || str_contains($name, 'repair') ||
+                        str_contains($name, 'tire') || str_contains($name, 'tyre') || str_contains($name, 'wheel balance')) {
                         $hasOil = true;
                     }
                 }
@@ -726,7 +818,8 @@ class BayManager {
             }
             if ($sc === 'repair' || $sc === 'maintenance' || $sc === 'care' ||
                 in_array($pc, ['engine_oil', 'oil_filter', 'fluid', 'spare_part'], true) ||
-                str_contains($name, 'oil') || str_contains($name, 'filter') || str_contains($name, 'repair')) {
+                str_contains($name, 'oil') || str_contains($name, 'filter') || str_contains($name, 'repair') ||
+                str_contains($name, 'tire') || str_contains($name, 'tyre') || str_contains($name, 'wheel balance')) {
                 $hasOil = true;
             }
         }
@@ -1233,6 +1326,65 @@ class BayManager {
         return null;
     }
 
+    /** Finish add-on work attached to the bay job that just completed. */
+    private static function finishSameBayVisitAddons(PDO $pdo, int $parentOrderId, string $now): void {
+        $stmt = $pdo->prepare("SELECT addon_order_id FROM order_visit_addons WHERE parent_order_id = ? AND workflow_mode = 'same_bay'");
+        $stmt->execute([$parentOrderId]);
+        foreach ($stmt->fetchAll(PDO::FETCH_COLUMN) as $addonOrderId) {
+            $addonOrderId = (int)$addonOrderId;
+            $pdo->prepare("UPDATE order_tasks SET status = 'completed', completed_at = ?, updated_at = ? WHERE order_id = ? AND status NOT IN ('completed', 'pending_prereq')")
+                ->execute([$now, $now, $addonOrderId]);
+            $pdo->prepare("UPDATE order_tasks SET status = 'completed', completed_at = ?, updated_at = ? WHERE order_id = ? AND status = 'pending_prereq'")
+                ->execute([$now, $now, $addonOrderId]);
+            $pdo->prepare("UPDATE orders SET status = 'finished', finished_at = COALESCE(finished_at, ?), bay_id = NULL WHERE id = ? AND status NOT IN ('cancelled', 'finished')")
+                ->execute([$now, $addonOrderId]);
+        }
+    }
+
+    /** Release one deferred service order after the current visit is fully finished. */
+    private static function activateNextVisitAddon(PDO $pdo, int $parentOrderId, string $now): void {
+        $parentStmt = $pdo->prepare("SELECT parent_order_id FROM order_visit_addons WHERE addon_order_id = ? LIMIT 1");
+        $candidateStmt = $pdo->prepare("SELECT ao.id, ot.id AS task_id, ot.task_type FROM order_visit_addons va JOIN orders ao ON ao.id = va.addon_order_id JOIN order_tasks ot ON ot.order_id = ao.id AND ot.status = 'pending_prereq' WHERE va.parent_order_id = ? AND va.workflow_mode = 'next' AND ao.status = 'addon_pending' ORDER BY va.id, ot.sequence, ot.id LIMIT 1");
+
+        // Prefer work explicitly added to the visit just completed; if none remains,
+        // walk up the add-on chain and release the next sibling in FIFO order.
+        $visitParentId = $parentOrderId;
+        $visited = [];
+        while ($visitParentId > 0 && !isset($visited[$visitParentId])) {
+            $visited[$visitParentId] = true;
+            $candidateStmt->execute([$visitParentId]);
+            $next = $candidateStmt->fetch(PDO::FETCH_ASSOC);
+            if ($next) {
+                $taskStatus = ($next['task_type'] === 'oil_change') ? 'ready_for_tech' : 'waiting';
+                $pdo->prepare("UPDATE order_tasks SET status = ?, updated_at = ? WHERE id = ? AND status = 'pending_prereq'")
+                    ->execute([$taskStatus, $now, (int)$next['task_id']]);
+                $pdo->prepare("UPDATE orders SET status = 'waiting', bay_id = NULL, arrived_at = COALESCE(arrived_at, ?), repair_status = CASE WHEN ? = 'oil_change' THEN 'waiting_tech' ELSE repair_status END WHERE id = ? AND status = 'addon_pending'")
+                    ->execute([$now, $next['task_type'], (int)$next['id']]);
+                return;
+            }
+
+            $parentStmt->execute([$visitParentId]);
+            $visitParentId = (int)$parentStmt->fetchColumn();
+        }
+    }
+
+    /** Release the next service appended to an unpaid visit after QC completes. */
+    private static function activatePendingVisitTask(PDO $pdo, int $orderId, string $now): ?array {
+        $stmt = $pdo->prepare("SELECT id, task_type, title FROM order_tasks WHERE order_id = ? AND task_type IN ('wash', 'oil_change') AND status = 'pending_prereq' ORDER BY sequence, id LIMIT 1");
+        $stmt->execute([$orderId]);
+        $task = $stmt->fetch(PDO::FETCH_ASSOC);
+        if (!$task) {
+            return null;
+        }
+
+        $taskStatus = $task['task_type'] === 'oil_change' ? 'ready_for_tech' : 'waiting';
+        $pdo->prepare("UPDATE order_tasks SET status = ?, updated_at = ? WHERE id = ? AND status = 'pending_prereq'")
+            ->execute([$taskStatus, $now, (int)$task['id']]);
+        $pdo->prepare("UPDATE orders SET status = 'waiting', bay_id = NULL, arrived_at = COALESCE(arrived_at, ?), repair_status = CASE WHEN ? = 'oil_change' THEN 'waiting_tech' ELSE repair_status END WHERE id = ?")
+            ->execute([$now, $task['task_type'], $orderId]);
+        return $task;
+    }
+
     /**
      * Mark an order as "Customer arrived" -> joins waiting queue in FIFO order.
      */
@@ -1366,6 +1518,146 @@ class BayManager {
             return in_array($skillTag, ['detailing', 'detail_only', 'wash_detail', 'wash_only', 'wash_and_oil'], true);
         }
         return false;
+    }
+
+    /** Advance or undo the persisted washer workflow for a wash-bay job. */
+    public static function updateWasherStep(PDO $pdo, int $bayId, int $orderId, string $operation, int $userId, string $userName, string $userRole): array {
+        self::ensureTables($pdo);
+        if (!in_array($operation, ['advance', 'undo'], true)) {
+            return ['success' => false, 'error' => 'INVALID_OPERATION', 'message' => 'Invalid wash step operation.'];
+        }
+
+        $ownsTransaction = !$pdo->inTransaction();
+        if ($ownsTransaction) $pdo->beginTransaction();
+        try {
+            $forUpdate = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'mysql' ? ' FOR UPDATE' : '';
+            $bayStmt = $pdo->prepare("SELECT * FROM bays WHERE id = ?" . $forUpdate);
+            $bayStmt->execute([$bayId]);
+            $bay = $bayStmt->fetch(PDO::FETCH_ASSOC);
+            if (!$bay || $bay['bay_type'] !== 'wash' || $bay['status'] !== 'busy' || (int)$bay['current_order_id'] !== $orderId) {
+                if ($ownsTransaction) $pdo->rollBack();
+                return ['success' => false, 'error' => 'BAY_ORDER_MISMATCH', 'message' => 'This wash job is no longer assigned to this bay. Refresh the screen.'];
+            }
+
+            $taskStmt = $pdo->prepare("SELECT * FROM order_tasks WHERE order_id = ? AND task_type = 'wash' ORDER BY sequence, id LIMIT 1" . $forUpdate);
+            $taskStmt->execute([$orderId]);
+            $task = $taskStmt->fetch(PDO::FETCH_ASSOC);
+            if (!$task || !in_array($task['status'], ['in_progress', 'completed'], true)) {
+                if ($ownsTransaction) $pdo->rollBack();
+                return ['success' => false, 'error' => 'WASH_TASK_NOT_ACTIVE', 'message' => 'The wash task is not active in this bay.'];
+            }
+            $step = max(0, min(5, (int)$task['wash_step']));
+            $now = date('Y-m-d H:i:s');
+            $orderStmt = $pdo->prepare('SELECT order_number, plate_number FROM orders WHERE id = ?');
+            $orderStmt->execute([$orderId]);
+            $order = $orderStmt->fetch(PDO::FETCH_ASSOC);
+            if (!$order) throw new RuntimeException('Order not found.');
+
+            if ($operation === 'undo') {
+                if ($step <= 0) {
+                    if ($ownsTransaction) $pdo->rollBack();
+                    return ['success' => false, 'error' => 'FIRST_STEP', 'message' => 'There is no previous wash step to undo.'];
+                }
+                $step--;
+                $pdo->prepare("UPDATE order_tasks SET wash_step = ?, status = 'in_progress', completed_at = NULL, completed_by_user_id = NULL, updated_at = ? WHERE id = ?")
+                    ->execute([$step, $now, $task['id']]);
+                $pdo->prepare("UPDATE orders SET status = 'washing', finished_at = NULL WHERE id = ?")
+                    ->execute([$orderId]);
+                if ($step < 5) {
+                    $pdo->prepare("UPDATE order_tasks SET status = 'pending_prereq', completed_at = NULL, completed_by_user_id = NULL, updated_at = ? WHERE order_id = ? AND task_type = 'qc'")
+                        ->execute([$now, $orderId]);
+                }
+                $action = 'wash_step_undone';
+            } else {
+                if ($step >= 5) {
+                    if ($ownsTransaction) $pdo->rollBack();
+                    return ['success' => false, 'error' => 'WASH_ALREADY_PASSED', 'message' => 'Wash and QC are already complete.'];
+                }
+                $step++;
+                $pdo->prepare("UPDATE order_tasks SET wash_step = ?, updated_at = ? WHERE id = ?")
+                    ->execute([$step, $now, $task['id']]);
+                $action = 'wash_step_advanced';
+                if ($step === 5) {
+                    $pdo->prepare("UPDATE order_tasks SET status = 'completed', completed_at = ?, completed_by_user_id = ?, updated_at = ? WHERE id = ?")
+                        ->execute([$now, $userId, $now, $task['id']]);
+                    $pdo->prepare("UPDATE order_tasks SET status = 'completed', completed_at = ?, completed_by_user_id = ?, updated_at = ? WHERE order_id = ? AND task_type = 'qc'")
+                        ->execute([$now, $userId, $now, $orderId]);
+                    self::finishSameBayVisitAddons($pdo, $orderId, $now);
+
+                    $directTech = $pdo->prepare("SELECT id FROM order_tasks WHERE order_id = ? AND task_type = 'oil_change' AND status NOT IN ('completed', 'cancelled') LIMIT 1" . $forUpdate);
+                    $directTech->execute([$orderId]);
+                    $addonTech = $pdo->prepare("SELECT 1 FROM order_visit_addons va JOIN orders ao ON ao.id = va.addon_order_id JOIN order_tasks ot ON ot.order_id = ao.id WHERE va.parent_order_id = ? AND va.workflow_mode = 'next' AND ao.status = 'addon_pending' AND ot.task_type = 'oil_change' AND ot.status = 'pending_prereq' LIMIT 1");
+                    $addonTech->execute([$orderId]);
+                    $hasNextTech = (bool)$directTech->fetchColumn() || (bool)$addonTech->fetchColumn();
+                    if (!$hasNextTech) {
+                        $pdo->prepare("UPDATE orders SET status = 'finished', finished_at = ?, bay_id = NULL WHERE id = ?")
+                            ->execute([$now, $orderId]);
+                        $pdo->prepare("UPDATE bays SET status = 'free', current_order_id = NULL, occupied_at = NULL, last_freed_at = ?, updated_at = ? WHERE id = ? AND current_order_id = ?")
+                            ->execute([$now, $now, $bayId, $orderId]);
+                    }
+                }
+            }
+
+            $stepNames = ['Pre-rinse', 'Foam', 'Scrub', 'Dry & Shine', 'QC'];
+            $stepName = $step > 0 ? $stepNames[$step - 1] : 'Ready';
+            $details = ($operation === 'undo' ? 'Washer undid ' : 'Washer completed ') . $stepName . " (step {$step}/5) on order #" . $order['order_number'];
+            $pdo->prepare("INSERT INTO bay_history (order_id, bay_id, bay_name, plate_number, action, performed_by, performed_by_name, performed_by_role, details, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+                ->execute([$orderId, $bayId, $bay['bay_name'], $order['plate_number'], $action, $userId, $userName, $userRole, $details, $now]);
+
+            if ($ownsTransaction) $pdo->commit();
+            return ['success' => true, 'wash_step' => $step, 'has_next_tech' => $operation === 'advance' && $step === 5 ? $hasNextTech : null, 'ready_for_pickup' => $operation === 'advance' && $step === 5 && !$hasNextTech, 'order_id' => $orderId];
+        } catch (Throwable $e) {
+            if ($ownsTransaction && $pdo->inTransaction()) $pdo->rollBack();
+            error_log('Washer step update failed: ' . $e->getMessage());
+            return ['success' => false, 'error' => 'WASH_STEP_FAILED', 'message' => 'Could not update the wash step. Please refresh and try again.'];
+        }
+    }
+
+    /** Release a QC-passed mixed visit from the wash bay into the technical queue. */
+    public static function handoverWasherJobToTech(PDO $pdo, int $bayId, int $orderId, int $userId, string $userName, string $userRole): array {
+        self::ensureTables($pdo);
+        $ownsTransaction = !$pdo->inTransaction();
+        if ($ownsTransaction) $pdo->beginTransaction();
+        try {
+            $forUpdate = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'mysql' ? ' FOR UPDATE' : '';
+            $bayStmt = $pdo->prepare("SELECT * FROM bays WHERE id = ?" . $forUpdate);
+            $bayStmt->execute([$bayId]);
+            $bay = $bayStmt->fetch(PDO::FETCH_ASSOC);
+            $stepStmt = $pdo->prepare("SELECT wash_step FROM order_tasks WHERE order_id = ? AND task_type = 'wash' ORDER BY sequence, id LIMIT 1" . $forUpdate);
+            $stepStmt->execute([$orderId]);
+            if (!$bay || $bay['bay_type'] !== 'wash' || (int)($bay['current_order_id'] ?? 0) !== $orderId || (int)$stepStmt->fetchColumn() !== 5) {
+                if ($ownsTransaction) $pdo->rollBack();
+                return ['success' => false, 'error' => 'HANDOVER_NOT_READY', 'message' => 'Complete all wash steps and QC before handing over to Tech.'];
+            }
+
+            $now = date('Y-m-d H:i:s');
+            $techStmt = $pdo->prepare("SELECT id FROM order_tasks WHERE order_id = ? AND task_type = 'oil_change' AND status NOT IN ('completed', 'cancelled') ORDER BY sequence, id LIMIT 1" . $forUpdate);
+            $techStmt->execute([$orderId]);
+            $techTaskId = (int)$techStmt->fetchColumn();
+            if ($techTaskId > 0) {
+                $pdo->prepare("UPDATE order_tasks SET status = 'ready_for_tech', updated_at = ? WHERE id = ?")
+                    ->execute([$now, $techTaskId]);
+                $pdo->prepare("UPDATE orders SET status = 'waiting', repair_status = 'waiting_tech', bay_id = NULL WHERE id = ?")
+                    ->execute([$orderId]);
+            } else {
+                self::activateNextVisitAddon($pdo, $orderId, $now);
+                $pdo->prepare("UPDATE orders SET status = 'finished', finished_at = COALESCE(finished_at, ?), bay_id = NULL WHERE id = ?")
+                    ->execute([$now, $orderId]);
+            }
+            $pdo->prepare("UPDATE bays SET status = 'free', current_order_id = NULL, occupied_at = NULL, last_freed_at = ?, updated_at = ? WHERE id = ? AND current_order_id = ?")
+                ->execute([$now, $now, $bayId, $orderId]);
+            $orderStmt = $pdo->prepare('SELECT order_number, plate_number FROM orders WHERE id = ?');
+            $orderStmt->execute([$orderId]);
+            $order = $orderStmt->fetch(PDO::FETCH_ASSOC);
+            $pdo->prepare("INSERT INTO bay_history (order_id, bay_id, bay_name, plate_number, action, performed_by, performed_by_name, performed_by_role, details, created_at) VALUES (?, ?, ?, ?, 'sent_to_tech', ?, ?, ?, ?, ?)")
+                ->execute([$orderId, $bayId, $bay['bay_name'], $order['plate_number'], $userId, $userName, $userRole, "Washer handed order #{$order['order_number']} to the technical queue.", $now]);
+            if ($ownsTransaction) $pdo->commit();
+            return ['success' => true, 'order_id' => $orderId, 'message' => 'Vehicle handed over to the technical queue.'];
+        } catch (Throwable $e) {
+            if ($ownsTransaction && $pdo->inTransaction()) $pdo->rollBack();
+            error_log('Washer tech handover failed: ' . $e->getMessage());
+            return ['success' => false, 'error' => 'TECH_HANDOVER_FAILED', 'message' => 'Could not hand over this vehicle. Please refresh and try again.'];
+        }
     }
 
     /**
@@ -2163,6 +2455,8 @@ class BayManager {
                 ")->execute([$now, $now, $currentTask['id']]);
             }
 
+            self::finishSameBayVisitAddons($pdo, $orderId, $now);
+
             // 8. Calculate actual duration & check Learning Engine
             $occupiedTs = !empty($bay['occupied_at']) ? strtotime($bay['occupied_at']) : (!empty($order['started_at']) ? strtotime($order['started_at']) : time());
             $actualMins = max(1, (int)round((time() - $occupiedTs) / 60));
@@ -2408,6 +2702,7 @@ class BayManager {
                     bay_id = NULL
                 WHERE id = ?
             ")->execute([$now, $orderId]);
+            self::activateNextVisitAddon($pdo, $orderId, $now);
 
             $details = "Car {$order['plate_number']} fully finished by {$userName} ({$userRole}). {$bayName} is now Free and order is Ready for pickup.";
             $pdo->prepare("
@@ -2546,7 +2841,7 @@ class BayManager {
             return ['success' => false, 'error' => 'ORDER_ALREADY_FINISHED', 'message' => "Order #{$orderId} is already {$order['status']}."];
         }
 
-        if (($order['payment_status'] ?? '') !== 'paid') {
+        if (($order['payment_status'] ?? '') !== 'paid' && !in_array($userRole, ['cashier', 'manager', 'owner'], true)) {
             return ['success' => false, 'error' => 'PAYMENT_REQUIRED', 'message' => 'Order payment must be confirmed before passing QC.'];
         }
 
@@ -2574,12 +2869,43 @@ class BayManager {
                 WHERE order_id = ? AND task_type = 'qc'
             ")->execute([$now, $now, $orderId]);
 
+            $nextVisitTask = self::activatePendingVisitTask($pdo, $orderId, $now);
+            if ($nextVisitTask) {
+                if (!class_exists('AuditLogger')) {
+                    require_once __DIR__ . '/AuditLogger.php';
+                }
+                AuditLogger::logStrict(
+                    $pdo,
+                    'QC_PASS_NEXT_SERVICE',
+                    "Supervisor {$userName} ({$userRole}) passed QC for vehicle {$order['plate_number']}; next service queued: {$nextVisitTask['title']}.",
+                    'orders',
+                    (string)$orderId,
+                    $userId,
+                    $userName,
+                    $userRole
+                );
+                $pdo->prepare("INSERT INTO bay_history (order_id, plate_number, action, performed_by, performed_by_name, performed_by_role, details, created_at) VALUES (?, ?, 'sent_to_next_service', ?, ?, ?, ?, ?)")
+                    ->execute([$orderId, $order['plate_number'], $userId, $userName, $userRole, "QC passed. Vehicle queued for next service: {$nextVisitTask['title']}.", $now]);
+                if ($pdo->inTransaction()) {
+                    $pdo->commit();
+                }
+                return [
+                    'success' => true,
+                    'order_id' => $orderId,
+                    'plate_number' => $order['plate_number'],
+                    'status' => 'waiting',
+                    'next_task' => $nextVisitTask['title'],
+                    'message' => "QC passed. {$order['plate_number']} is queued for {$nextVisitTask['title']}."
+                ];
+            }
+
             // Complete order: Ready for Pickup
             $pdo->prepare("
                 UPDATE orders 
                 SET status = 'finished', finished_at = COALESCE(finished_at, ?), bay_id = NULL
                 WHERE id = ?
             ")->execute([$now, $orderId]);
+            self::activateNextVisitAddon($pdo, $orderId, $now);
 
             // Strict audit logging
             if (!class_exists('AuditLogger')) {

@@ -404,6 +404,7 @@ class PosApp {
     static selectedCategory = 'all';
     static currentCustomer = null; // { id, name, phone, plate, vehicle_type }
     static cart = []; // [ { id, type, name_en, name_km, price_usd, price_khr, qty, product_id, service_id } ]
+    static visitAddContext = null;
     static currentDiscount = { type: 'none', value: 0 }; // type: 'none'|'percent'|'fixed', value: number
     static pointsApplied = false;
     static pointsToRedeem = 0;
@@ -4102,6 +4103,9 @@ class PosApp {
      */
     static updateUserHeaderInfo() {
         if (!this.currentUser) return;
+        const isWasher = String(this.currentUser.role || '').toLowerCase() === 'washer';
+        const cashierActionsButton = document.getElementById('btnOpenCashierActions');
+        if (cashierActionsButton) cashierActionsButton.style.display = isWasher ? 'none' : 'inline-flex';
         const roleName = this.currentUser.role_name_km && I18nManager.getLang() === 'km'
             ? this.currentUser.role_name_km
             : (this.currentUser.role_name_en && I18nManager.getLang() === 'en'
@@ -5302,6 +5306,10 @@ class PosApp {
         return (this.cart || []).some(item => ['service', 'repair'].includes(item.type));
     }
 
+    static normalizePlateForVisit(plate) {
+        return String(plate || '').toUpperCase().replace(/[^\p{L}\p{N}]/gu, '');
+    }
+
     static requireRegisteredCustomerForServices() {
         this.showToastNotice(
             'Choose or add a registered customer before adding a service.',
@@ -5310,7 +5318,7 @@ class PosApp {
         this.openCustomerSelectModal();
     }
 
-    static addServiceToCart(serviceId) {
+    static async addServiceToCart(serviceId) {
         if (!this.hasRegisteredCustomer()) {
             this.requireRegisteredCustomerForServices();
             return;
@@ -5321,6 +5329,38 @@ class PosApp {
 
         const svc = (catalog.services || []).find(s => s.id === serviceId);
         if (!svc) return;
+
+        const customerPlate = (this.currentCustomer?.plate || '').trim();
+        this.visitAddContext = null;
+        if (customerPlate) {
+            try {
+                const visitResult = await PosApi.getActiveServiceVisit(customerPlate);
+                const visit = visitResult?.visit;
+                if (visit) {
+                    const locationLabel = visit.location?.type === 'bay'
+                        ? `Bay ${visit.location.bay_number}`
+                        : 'the waiting queue';
+                    const question = visit.location?.type === 'bay'
+                        ? `This car is in ${locationLabel}. Add this service to the current visit?`
+                        : `This car is in the waiting queue. Add this service to the current visit?`;
+                    const confirmed = await this.showAppConfirm(question, 'Add service to current visit', {
+                        confirmLabel: 'Add',
+                        cancelLabel: 'Cancel'
+                    });
+                    if (!confirmed) return;
+                    this.visitAddContext = {
+                        order_id: Number(visit.order.id),
+                        plate: this.normalizePlateForVisit(customerPlate),
+                        location: visit.location,
+                        payment_status: visit.order.payment_status,
+                        outstanding_usd: Number(visit.order.total_usd || 0)
+                    };
+                }
+            } catch (error) {
+                this.showToastNotice(error.message || 'Unable to verify the car’s current visit. Please try again.', 'error');
+                return;
+            }
+        }
 
         const vtype = this.selectedVehicleType;
         const matrix = catalog.pricing_matrix || {};
@@ -5451,11 +5491,13 @@ class PosApp {
 
     static removeCartItem(index) {
         this.cart.splice(index, 1);
+        if (!this.cartContainsServices()) this.visitAddContext = null;
         this.renderCart();
     }
 
     static clearCart() {
         this.cart = [];
+        this.visitAddContext = null;
         this.isLongWaitBannerDismissed = false;
         const longWaitBanner = document.getElementById('cartLongWaitBanner');
         if (longWaitBanner) longWaitBanner.style.display = 'none';
@@ -5798,7 +5840,17 @@ class PosApp {
                 const bays = res.bays || [];
                 const washQ = res.wash_queue || [];
                 const techQ = res.technical_queue || [];
-                const allQueue = [...washQ, ...techQ];
+                // Mixed orders are intentionally eligible for both wash and
+                // technical bays before work starts. Keep that dual eligibility
+                // for bay matching, but list each order only once in the queue.
+                const queueRowsByOrder = new Map();
+                [...washQ, ...techQ].forEach((item, index) => {
+                    const orderKey = Number(item.order_id || item.id || 0) > 0
+                        ? `order:${Number(item.order_id || item.id)}`
+                        : (item.order_number ? `number:${item.order_number}` : `row:${index}:${item.plate_number || ''}`);
+                    if (!queueRowsByOrder.has(orderKey)) queueRowsByOrder.set(orderKey, item);
+                });
+                const allQueue = [...queueRowsByOrder.values()];
                 const totalWaiting = res.total_waiting ?? washQ.length;
 
                 if (countBadge) countBadge.textContent = totalWaiting;
@@ -5893,7 +5945,7 @@ class PosApp {
                 } else {
                     let qHtml = '';
                     allQueue.forEach((item, idx) => {
-                        const posLabel = idx === 0 ? '1st (Next)' : (idx === 1 ? '2nd' : `${idx + 1}th`);
+                        const posLabel = item.position_label || (idx === 0 ? '1st (Next)' : (idx === 1 ? '2nd' : `${idx + 1}th`));
                         const plate = (item.plate_number || 'Walk-in').trim();
                         const cust = this.formatCustomerName(item.customer_name) || 'Walk-in Guest';
                         const svc = item.service_names || item.services || 'Standard Wash';
@@ -5933,7 +5985,7 @@ class PosApp {
                                 <td><span style="font-weight: 800; font-size: 0.8rem; color: #0284c7;">${posLabel}</span></td>
                                 <td><span class="plate-pill"><i class="fa-solid fa-car-side" style="font-size: 0.72rem; opacity: 0.75; margin-right: 4px;"></i> ${this.escapeHtml(plate)}</span></td>
                                 <td><div style="font-weight: 650; font-size: 0.85rem;">${this.escapeHtml(cust)}</div></td>
-                                <td><div style="font-size: 0.82rem; color: #475569; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${this.escapeHtml(svc)}</div></td>
+                                <td><div title="${this.escapeHtml(svc)}" style="font-size: 0.82rem; color: #475569; max-width: 220px; white-space: normal; overflow-wrap: anywhere;">${this.escapeHtml(svc)}</div></td>
                                 <td>${statusBadge}</td>
                                 <td style="text-align: right;">
                                     ${actionBtnHtml}
@@ -7459,6 +7511,9 @@ class PosApp {
         }
         const cleanName = this.stripHtml(name) || 'Customer';
         const cleanPlate = this.stripHtml(plate);
+        if (this.visitAddContext && this.visitAddContext.plate !== this.normalizePlateForVisit(cleanPlate)) {
+            this.visitAddContext = null;
+        }
 
         let pts = (loyaltyPoints !== null && loyaltyPoints !== undefined) ? parseInt(loyaltyPoints, 10) : undefined;
         if (pts === undefined && customerId) {
@@ -8482,8 +8537,10 @@ class PosApp {
         };
 
         const totals = this.calculateTotals();
-        document.getElementById('payModalTotalUsd').textContent = `$${totals.totalUsd.toFixed(2)}`;
-        document.getElementById('payModalTotalKhr').textContent = `${totals.totalKhr.toLocaleString()} ៛`;
+        const visitOutstanding = this.getVisitOutstandingAmount();
+        const amountDue = totals.totalUsd + visitOutstanding;
+        document.getElementById('payModalTotalUsd').textContent = `$${amountDue.toFixed(2)}`;
+        document.getElementById('payModalTotalKhr').textContent = `${Math.round(amountDue * totals.exchangeRate).toLocaleString()} ៛`;
 
         // Update Duty Staff Summary inside modal (Task 5: Consolidated display from Cart)
         const hasWash = this.cart.some(it => it.type === 'service' && !this.isMechanicalService(it));
@@ -8570,7 +8627,7 @@ class PosApp {
 
         // Reset payment method to cash
         this.switchPaymentMethod('cash');
-        document.getElementById('cashTenderInput').value = totals.totalUsd.toFixed(2);
+        document.getElementById('cashTenderInput').value = amountDue.toFixed(2);
         this.calculateChange();
 
         document.getElementById('modalPayment').classList.add('open');
@@ -8641,13 +8698,20 @@ class PosApp {
 
     static calculateChange() {
         const totals = this.calculateTotals();
-        const payableUsd = totals.totalUsd;
+        const payableUsd = totals.totalUsd + this.getVisitOutstandingAmount();
         const tendered = parseFloat(document.getElementById('cashTenderInput').value) || 0;
         const changeUsd = Math.max(0, tendered - payableUsd);
         const changeKhr = Math.round(changeUsd * totals.exchangeRate);
 
         document.getElementById('payChangeUsd').textContent = `$${changeUsd.toFixed(2)}`;
         document.getElementById('payChangeKhr').textContent = `${changeKhr.toLocaleString()} ៛`;
+    }
+
+    static getVisitOutstandingAmount() {
+        if (!this.visitAddContext || String(this.visitAddContext.payment_status || '').toLowerCase() !== 'unpaid') {
+            return 0;
+        }
+        return Math.max(0, Number(this.visitAddContext.outstanding_usd) || 0);
     }
 
     static handleUseLoyaltyPoints() {
@@ -8669,8 +8733,8 @@ class PosApp {
 
     static updatePaymentModalTotals() {
         const totals = this.calculateTotals();
-        const payableUsd = totals.totalUsd;
-        const payableKhr = totals.totalKhr;
+        const payableUsd = totals.totalUsd + this.getVisitOutstandingAmount();
+        const payableKhr = Math.round(payableUsd * totals.exchangeRate);
 
         const usdEl = document.getElementById('payModalTotalUsd');
         const khrEl = document.getElementById('payModalTotalKhr');
@@ -8855,7 +8919,7 @@ class PosApp {
         const nextOilDate = document.getElementById('cartNextOilDateInput')?.value || null;
 
         // Requirement 4: Empty cash must not count as paid in full; block payment when cash is less than total
-        const payableUsd = Math.max(0, totals.totalUsd - (this.pointsDiscountUsd || 0));
+        const payableUsd = Math.max(0, totals.totalUsd + this.getVisitOutstandingAmount());
         let tendered = payableUsd;
         let change = 0;
         if (this.paymentMethod === 'cash') {
@@ -8890,6 +8954,7 @@ class PosApp {
 
         const orderPayload = {
             idempotency_key: idempotencyKey,
+            visit_add_to_order_id: this.visitAddContext ? this.visitAddContext.order_id : null,
             plate_number: customer.plate,
             customer_name: customer.name,
             customer_phone: customer.phone,
@@ -9825,6 +9890,7 @@ class PosApp {
     // ========================================================
     static currentBaysData = null;
     static isBaysPolling = false;
+    static finishingBayOrders = new Set();
 
     static async fetchBaysAndQueue(isAutoPoll = false) {
         if (!this.isOnline) {
@@ -9930,6 +9996,7 @@ class PosApp {
     static renderCashierBays(bays, washQueue = [], techQueue = []) {
         const container = document.getElementById('cashierBaysGrid');
         if (!container) return;
+        const allQueue = [...(washQueue || []), ...(techQueue || [])];
 
         if (!Array.isArray(bays) || bays.length === 0) {
             container.innerHTML = `<div style="grid-column: 1/-1; text-align: center; padding: 1.5rem; color: var(--text-muted);">${I18nManager.t('noBaysFound') || 'No bays found'}</div>`;
@@ -9997,9 +10064,14 @@ class PosApp {
                 }
             } else {
                 const plate = bay.plate_number || '--';
-                const custName = bay.customer_name ? this.stripHtml(bay.customer_name) : 'Walk-in';
+                const currentCar = bay.current_car || {};
+                const orderId = Number(bay.current_order_id || currentCar.order_id || 0);
+                const orderNumber = bay.order_number || currentCar.order_number || (orderId ? `ORD-${orderId}` : '');
+                const custName = currentCar.customer_name || bay.customer_name || 'Registered Customer';
                 const service = bay.service_names ? this.stripHtml(bay.service_names) : 'Car Wash';
                 const duration = bay.in_bay_minutes ?? 0;
+                const finishRole = isOil ? 'technical' : 'cashier';
+                const finishLabel = isOil ? 'Finish Service' : (I18nManager.t('completeWashQc') || 'Complete Wash & QC');
                 cardContentHtml = `
                     <div class="bay-occupied-info">
                         <div class="bay-plate-timer-row">
@@ -10015,8 +10087,12 @@ class PosApp {
                         </div>
                         <div class="bay-meta-row">
                             <span><i class="fa-regular fa-user"></i> ${this.escapeHtml(custName)}</span>
-                            <span class="bay-ord-badge">#${this.escapeHtml(bay.order_number || '')}</span>
+                            <span class="bay-ord-badge">${this.escapeHtml(orderNumber)}</span>
                         </div>
+                        <button type="button" class="btn-complete-green cashier-bay-complete" ${!this.isOnline ? 'disabled title="Offline"' : ''}
+                            onclick="PosApp.openWasherFinishPrompt(${bay.id}, ${orderId}, '${this.escapeHtml(plate)}', '${this.escapeHtml(bay.bay_name)}', 0, '${finishRole}')">
+                            <i class="fa-solid fa-circle-check"></i> ${finishLabel}
+                        </button>
                     </div>
                 `;
             }
@@ -10089,18 +10165,23 @@ class PosApp {
         let html = '';
         displayBays.forEach(bay => {
             const isFree = (bay.status === 'free');
-            const isMixed = (bay.is_mixed == 1 || (bay.current_car && bay.current_car.is_mixed == 1));
             const duration = bay.in_bay_minutes ?? 0;
             const plate = bay.plate_number || '--';
-            const service = bay.service_names ? this.stripHtml(bay.service_names) : 'Car Wash Service';
-            const vehicleCar = bay.vehicle_type ? (bay.vehicle_type.toUpperCase() + ' • ' + (bay.customer_name || 'Walk-in')) : (bay.customer_name || 'Vehicle in Wash');
+            const serviceNames = bay.service_names || bay.current_car?.service_names;
+            const service = serviceNames ? this.stripHtml(serviceNames) : 'Car Wash Service';
+            const customerName = bay.current_car?.customer_name || bay.customer_name || 'Registered Customer';
+            const vehicleCar = bay.vehicle_type ? (bay.vehicle_type.toUpperCase() + ' • ' + customerName) : customerName;
+            const nextServiceName = bay.current_car?.next_service_name;
+            const targetMins = Math.max(1, Number(bay.current_car?.target_duration_minutes || 25));
 
-            const borderClass = isMixed ? 'border-finished' : isFree ? 'border-free' : 'border-service';
-            const accentClass = isMixed ? 'accent-finished' : isFree ? 'accent-free' : 'accent-service';
-            const tileClass = isMixed ? 'tile-finished' : isFree ? 'tile-free' : 'tile-service';
-            const chipClass = isMixed ? 'chip-finished' : isFree ? 'chip-free' : 'chip-service';
-            const chipIcon = isMixed ? 'fa-wrench' : isFree ? 'fa-circle-check' : 'fa-droplet';
-            const chipLabel = isMixed ? (I18nManager.t('readyForTech') || 'Ready for Tech') : isFree ? (I18nManager.t('free') || 'Available') : (I18nManager.t('inService') || 'In Service');
+            const washStep = Math.max(0, Math.min(5, Number(bay.current_car?.wash_step || 0)));
+            const hasNextTech = !!nextServiceName;
+            const isHandoverReady = !isFree && washStep >= 5 && hasNextTech;
+            const borderClass = isHandoverReady ? 'border-finished' : isFree ? 'border-free' : 'border-service';
+            const tileClass = isHandoverReady ? 'tile-finished' : isFree ? 'tile-free' : 'tile-service';
+            const chipClass = isHandoverReady ? 'chip-finished' : isFree ? 'chip-free' : 'chip-service';
+            const chipIcon = isHandoverReady ? 'fa-wrench' : isFree ? 'fa-circle-check' : 'fa-droplet';
+            const chipLabel = isHandoverReady ? 'Ready for Tech' : isFree ? (I18nManager.t('free') || 'Available') : (I18nManager.t('inService') || 'In Service');
 
             // Middle Section
             let bodyHtml = '';
@@ -10130,7 +10211,7 @@ class PosApp {
                 `;
             } else {
                 let rightMeta = '';
-                if (isMixed) {
+                if (washStep >= 5) {
                     rightMeta = `
                         <div class="timer-box">
                             <div class="done-badge"><i class="fa-solid fa-flag-checkered"></i> Done</div>
@@ -10141,7 +10222,7 @@ class PosApp {
                     rightMeta = `
                         <div class="timer-box">
                             <div class="timer-clock mono"><i class="fa-regular fa-clock mr-1"></i>${duration}m</div>
-                            <div class="timer-sub">${isKm ? 'នៃគោលដៅ ២៥ នាទី' : 'of 25 min target'}</div>
+                            <div class="timer-sub">${isKm ? `នៃគោលដៅ ${targetMins} នាទី` : `of ${targetMins} min target`}</div>
                         </div>
                     `;
                 }
@@ -10152,7 +10233,9 @@ class PosApp {
                             <div class="plate-badge-dark mono"><i class="fa-solid fa-car mr-1"></i>${this.escapeHtml(plate)}</div>
                             <div class="vehicle-info">
                                 <div class="vehicle-car">${this.escapeHtml(vehicleCar)}</div>
+                                <div class="vehicle-order-number">Order #${this.escapeHtml(bay.current_car?.order_number || bay.current_order_id || '')}</div>
                                 <div class="vehicle-service" title="${this.escapeHtml(service)}">${this.escapeHtml(service)}</div>
+                                ${nextServiceName ? `<div class="vehicle-service-next">Next: ${this.escapeHtml(nextServiceName)}</div>` : ''}
                             </div>
                         </div>
                         ${rightMeta}
@@ -10160,21 +10243,10 @@ class PosApp {
                 `;
 
                 // Calculate stage progress
-                const targetMins = 25;
-                const pct = isMixed ? 100 : Math.min(99, Math.round((duration / targetMins) * 100));
-                const curStep = isMixed ? 5 : Math.min(4, Math.floor(pct / 20));
-
                 let stagesCols = '';
                 stagesList.forEach((stg, i) => {
-                    let sBarClass = '';
-                    let sLblClass = '';
-                    if (isMixed) {
-                        sBarClass = 'finished-all';
-                        sLblClass = 'label-finished';
-                    } else {
-                        sBarClass = i < curStep ? 'completed' : i === curStep ? 'active blink' : '';
-                        sLblClass = i < curStep ? 'label-done' : i === curStep ? 'label-active' : '';
-                    }
+                    const sBarClass = i < washStep ? 'completed' : i === washStep && washStep < 5 ? 'active' : '';
+                    const sLblClass = i < washStep ? 'label-done' : i === washStep && washStep < 5 ? 'label-active' : '';
                     stagesCols += `
                         <div class="stage-col">
                             <div class="stage-bar ${sBarClass}"></div>
@@ -10184,26 +10256,30 @@ class PosApp {
                 });
                 stageHtml = `<div class="stage-tracker">${stagesCols}</div>`;
 
-                if (isMixed) {
+                if (washStep >= 5 && hasNextTech) {
                     actionHtml = `
                         <div class="bay-actions-row">
-                            <button type="button" class="btn-handover-purple" onclick="PosApp.openWasherFinishPrompt(${bay.id}, ${bay.current_order_id || 0}, '${this.escapeHtml(plate)}', '${this.escapeHtml(bay.bay_name)}', 1)">
-                                <i class="fa-solid fa-paper-plane mr-1"></i> ${I18nManager.t('handoverToTech') || 'Handover to Tech (Bay 4)'}
+                            <button type="button" class="btn-handover-purple washer-primary-action" onclick="PosApp.handleWasherHandoverToTech(${bay.id}, ${bay.current_order_id || 0}, event.currentTarget)">
+                                <i class="fa-solid fa-paper-plane mr-1"></i> Handover to Tech
                             </button>
-                            <button type="button" class="btn-crew-sub" title="Wash Notes">
-                                <i class="fa-solid fa-clipboard"></i>
+                            <button type="button" class="washer-undo-action" title="Undo last step" aria-label="Undo last step" onclick="PosApp.handleWasherStep(${bay.id}, ${bay.current_order_id || 0}, 'undo', event.currentTarget)">
+                                <i class="fa-solid fa-rotate-left"></i>
                             </button>
                         </div>
                     `;
                 } else {
+                    const isQcPassed = washStep >= 5;
+                    const nextStepLabel = stagesList[washStep] || '';
+                    const buttonLabel = washStep === 4 ? 'QC Passed' : `Start ${nextStepLabel}`;
                     actionHtml = `
                         <div class="bay-actions-row">
-                            <button type="button" class="btn-complete-green" onclick="PosApp.openWasherFinishPrompt(${bay.id}, ${bay.current_order_id || 0}, '${this.escapeHtml(plate)}', '${this.escapeHtml(bay.bay_name)}', 0)">
-                                <i class="fa-solid fa-circle-check mr-1"></i> ${I18nManager.t('completeWashQc') || 'Complete Wash & QC'}
+                            ${isQcPassed ? '' : `<button type="button" class="btn-complete-green washer-primary-action" onclick="PosApp.handleWasherStep(${bay.id}, ${bay.current_order_id || 0}, 'advance', event.currentTarget)">
+                                <i class="fa-solid fa-circle-check mr-1"></i> ${buttonLabel}
+                            </button>`}
+                            ${washStep > 0 && !isQcPassed ? `<button type="button" class="washer-undo-action" title="Undo last step" aria-label="Undo last step" onclick="PosApp.handleWasherStep(${bay.id}, ${bay.current_order_id || 0}, 'undo', event.currentTarget)">
+                                <i class="fa-solid fa-rotate-left"></i>
                             </button>
-                            <button type="button" class="btn-crew-sub" title="Crew Assigned">
-                                <i class="fa-solid fa-user-group mr-1"></i> 2
-                            </button>
+                            ` : ''}
                         </div>
                     `;
                 }
@@ -10235,6 +10311,56 @@ class PosApp {
     }
 
     static bayAssignmentInFlight = new Set();
+    static washerStepInFlight = new Set();
+
+    static async handleWasherStep(bayId, orderId, operation, triggerButton = null) {
+        if (String(this.currentUser?.role || '').toLowerCase() !== 'washer') return;
+        const key = `${bayId}:${orderId}`;
+        if (this.washerStepInFlight.has(key)) return;
+        this.washerStepInFlight.add(key);
+        if (triggerButton) {
+            triggerButton.disabled = true;
+            triggerButton.setAttribute('aria-busy', 'true');
+        }
+        try {
+            const res = await PosApi.updateWasherStep(bayId, orderId, operation);
+            if (!res?.success) {
+                this.showAppAlert(res?.message || 'Could not update wash progress.');
+                return;
+            }
+            if (res.ready_for_pickup) this.showToastNotice('QC passed. Vehicle is ready to pick up.', 'success');
+            await this.fetchBaysAndQueue(true);
+            await this.renderWasherScreen();
+        } catch (e) {
+            this.showAppAlert(e.data?.message || e.message || 'Could not update wash progress.');
+        } finally {
+            this.washerStepInFlight.delete(key);
+            if (triggerButton?.isConnected) {
+                triggerButton.disabled = false;
+                triggerButton.removeAttribute('aria-busy');
+            }
+        }
+    }
+
+    static async handleWasherHandoverToTech(bayId, orderId, triggerButton = null) {
+        if (String(this.currentUser?.role || '').toLowerCase() !== 'washer') return;
+        if (!window.confirm('Handover this vehicle to the technical bay?')) return;
+        if (triggerButton) triggerButton.disabled = true;
+        try {
+            const res = await PosApi.handoverWasherJobToTech(bayId, orderId);
+            if (!res?.success) {
+                this.showAppAlert(res?.message || 'Could not hand over this vehicle.');
+                return;
+            }
+            this.showToastNotice(res.message || 'Vehicle handed over to Tech.', 'success');
+            await this.fetchBaysAndQueue(true);
+            await this.renderWasherScreen();
+        } catch (e) {
+            this.showAppAlert(e.data?.message || e.message || 'Could not hand over this vehicle.');
+        } finally {
+            if (triggerButton?.isConnected) triggerButton.disabled = false;
+        }
+    }
 
     static async handleAssignBayOneTap(bayId, orderId, plate, bayName, triggerButton = null) {
         const assignmentKey = String(orderId);
@@ -10485,6 +10611,9 @@ class PosApp {
 
         if (modal) modal.classList.remove('open');
         if (effectiveOrderId <= 0 && bayId <= 0) return;
+        const completionKey = effectiveOrderId > 0 ? effectiveOrderId : `bay-${bayId}`;
+        if (this.finishingBayOrders.has(completionKey)) return;
+        this.finishingBayOrders.add(completionKey);
 
         try {
             let res;
@@ -10512,8 +10641,10 @@ class PosApp {
                 if (res && res.success) {
                     if (res.is_handshake) {
                         this.showToastNotice(`Wash completed. Car ${res.plate_number || ''} sent to Technical screen! Wash Bay is now Free.`, 'info');
+                    } else if (res.order_status === 'waiting' && res.next_task) {
+                        this.showToastNotice(`Wash and QC completed. Car ${res.plate_number || ''} is queued for ${res.next_task}.`, 'info');
                     } else {
-                        this.showToastNotice(`Wash completed for car ${res.plate_number || ''}. Free & Ready for payment.`, 'success');
+                        this.showToastNotice(`Wash and QC completed for car ${res.plate_number || ''}. Ready for pickup.`, 'success');
                     }
                     this.playChimeSound();
                     await this.fetchBaysAndQueue(true);
@@ -10527,6 +10658,8 @@ class PosApp {
             }
         } catch (e) {
             this.showAppAlert(e.data?.message || e.message || 'Error completing job');
+        } finally {
+            this.finishingBayOrders.delete(completionKey);
         }
     }
 
@@ -10926,7 +11059,7 @@ class PosApp {
 
     // ========================================================
     // JOB QUEUE BOARD (Live updates from web and staff - Requirements 6, 7, 8, 9)
-    static async renderJobQueue() {
+    static async renderJobQueue(skipBayRefresh = false) {
         const grid = document.getElementById('queueGrid');
         if (!grid) return;
 
@@ -10946,7 +11079,9 @@ class PosApp {
         if (offlineBanner) offlineBanner.style.display = 'none';
 
         // Requirement 1 & 4: Fetch bays and queue data
-        await this.fetchBaysAndQueue(true);
+        if (!skipBayRefresh) {
+            await this.fetchBaysAndQueue(true);
+        }
         // Proposal 4: Check for stale waiting orders from previous days
         this.checkStaleOrders();
 
@@ -11006,10 +11141,101 @@ class PosApp {
             this.currentQueueOrdersMap[ord.order_number] = ord;
         });
 
+        // Include every item from the authoritative bay queues even if the
+        // general order endpoint omitted an older or specially routed order.
+        const liveQueueItems = [
+            ...(this.currentBaysData?.wash_queue || []),
+            ...(this.currentBaysData?.technical_queue || [])
+        ];
+        liveQueueItems.forEach(item => {
+            const itemOrderId = Number(item.order_id || item.id || 0);
+            const itemOrderNumber = item.order_number || '';
+            let order = orders.find(o => (itemOrderId && Number(o.id || o.order_id || 0) === itemOrderId) || (itemOrderNumber && o.order_number === itemOrderNumber));
+            if (!order) {
+                order = {
+                    id: itemOrderId,
+                    order_id: itemOrderId,
+                    order_number: itemOrderNumber || (itemOrderId ? `ORD-${itemOrderId}` : 'Order'),
+                    total_usd: Number(item.total_usd || 0),
+                    payment_status: item.payment_status || 'unpaid'
+                };
+                orders.push(order);
+            }
+            order.id = Number(order.id || itemOrderId);
+            order.order_number = order.order_number || itemOrderNumber || (itemOrderId ? `ORD-${itemOrderId}` : 'Order');
+            order.plate_number = order.plate_number || item.plate_number || '';
+            order.customer_name = order.customer_name || item.customer_name || 'Registered Customer';
+            order.vehicle_type = order.vehicle_type || item.vehicle_type || '';
+            order.item_names = order.item_names || item.item_names || item.service_names || item.active_task?.title || '';
+            order.status = order.status || item.status || 'waiting';
+            order.bay_id = order.bay_id || item.bay_id || null;
+            order.bay_name = order.bay_name || item.bay_name || '';
+            order.in_bay_minutes = Number(order.in_bay_minutes ?? item.in_bay_minutes ?? item.duration_minutes ?? 0);
+            order.arrived_at = order.arrived_at || item.arrived_at || item.created_at || null;
+            this.currentQueueOrdersMap[order.order_number] = order;
+        });
+
+        // The order queue API intentionally omits orders that are already assigned
+        // to a bay. Merge the authoritative bay snapshot so the cashier queue shows
+        // the same active vehicles as the bay cards, including older active orders.
+        const activeBays = (this.currentBaysData?.bays || []).filter(b =>
+            b.status !== 'free' && Number(b.current_order_id || b.current_car?.order_id || 0) > 0
+        );
+        activeBays.forEach(bay => {
+            const car = bay.current_car || {};
+            const orderId = Number(bay.current_order_id || car.order_id || 0);
+            const orderNumber = bay.order_number || car.order_number || '';
+            let order = orders.find(o => Number(o.id || o.order_id || 0) === orderId || (orderNumber && o.order_number === orderNumber));
+            if (!order) {
+                order = {
+                    id: orderId,
+                    order_id: orderId,
+                    order_number: orderNumber || `ORD-${orderId}`,
+                    total_usd: 0,
+                    payment_status: car.payment_status || 'unpaid'
+                };
+                orders.push(order);
+            }
+            order.id = Number(order.id || orderId);
+            order.status = 'washing';
+            order.bay_id = Number(bay.id);
+            order.bay_name = bay.bay_name || `Bay ${bay.bay_number || bay.id}`;
+            order.plate_number = order.plate_number || car.plate_number || bay.plate_number || '';
+            if (!order.customer_name || /^(walk[ -]?in|guest)$/i.test(String(order.customer_name).trim())) {
+                order.customer_name = car.customer_name || bay.customer_name || 'Registered Customer';
+            }
+            order.vehicle_type = order.vehicle_type || car.vehicle_type || bay.vehicle_type || '';
+            order.item_names = order.item_names || car.service_names || bay.service_names || '';
+            order.in_bay_minutes = Number(bay.in_bay_minutes ?? bay.duration_minutes ?? car.duration_minutes ?? 0);
+            order.current_task_type = order.current_task_type || (bay.bay_type === 'oil_change' ? 'oil_change' : 'wash');
+            order.order_number = order.order_number || orderNumber || `ORD-${orderId}`;
+            this.currentQueueOrdersMap[order.order_number] = order;
+        });
+
+        const activeQueueIds = new Set([
+            ...(this.currentBaysData?.wash_queue || []),
+            ...(this.currentBaysData?.technical_queue || [])
+        ].map(item => Number(item.order_id || item.id || 0)).filter(Boolean));
+        const allOrders = orders.filter(o => (o.status || '').toLowerCase() !== 'cancelled');
+        const waitingOrders = allOrders.filter(o => {
+            const status = (o.status || 'waiting').toLowerCase();
+            return ['waiting', 'washing', 'confirmed'].includes(status) || !!o.bay_id || activeQueueIds.has(Number(o.id || o.order_id || 0));
+        });
+        const readyOrders = allOrders.filter(o => {
+            const status = (o.status || '').toLowerCase();
+            return !o.bay_id && (status === 'finished' || status === 'paid');
+        });
+        const countWaitingEl = document.getElementById('tabCountWaiting');
+        const countReadyEl = document.getElementById('tabCountReady');
+        const countAllEl = document.getElementById('tabCountAll');
+        const queueTotalBadge = document.getElementById('queueTotalWaitingBadge');
+
         // Tab Counts & Separation:
         // 'waiting': vehicles waiting to be assigned to bay or currently in service
         // 'ready': vehicles where service/waiting is done and are ready for pickup
         // 'all': all active non-cancelled jobs
+        if (countWaitingEl) countWaitingEl.textContent = waitingOrders.length;
+        if (countReadyEl) countReadyEl.textContent = readyOrders.length;
         if (countAllEl) countAllEl.textContent = allOrders.length;
         if (queueTotalBadge) queueTotalBadge.textContent = waitingOrders.length;
 
@@ -11074,17 +11300,23 @@ class PosApp {
             const isMechanicalWorking = (ord.repair_status === 'working' || (isInBay && assignedBay?.bay_type === 'oil_change'));
             let positionBadgeHtml = '';
 
-            if (isAtFinishingPad) {
-                badgeClass = 'finishing-pad';
-                badgeIcon = 'fa-sparkles';
-                statusText = I18nManager.t('finishingPadQc') || 'FINISHING PAD (QC)';
-                positionBadgeHtml = `<span class="queue-pos-badge qc"><i class="fa-solid fa-sparkles"></i> Finishing Pad (QC)</span>`;
-            } else if (isInBay && isMechanicalWorking) {
+            if (isInBay && isMechanicalWorking) {
                 badgeClass = 'working';
                 badgeIcon = 'fa-wrench';
                 statusText = I18nManager.t('statusInService') || 'IN SERVICE';
                 positionBadgeHtml = `<span class="queue-pos-badge in-bay"><i class="fa-solid fa-wrench"></i> ${this.escapeHtml(assignedBay?.bay_name || 'Oil Change Bay')}</span>`;
-            } else if (isInBay || status === 'washing') {
+            } else if (isInBay) {
+                badgeClass = 'washing';
+                badgeIcon = 'fa-spinner fa-spin';
+                statusText = I18nManager.t('statusWashing') || 'WASHING';
+                const bName = assignedBay?.bay_name || (assignedBayId ? ('Bay ' + assignedBayId) : 'Wash Bay');
+                positionBadgeHtml = `<span class="queue-pos-badge in-bay"><i class="fa-solid fa-shower"></i> ${this.escapeHtml(bName)}</span>`;
+            } else if (isAtFinishingPad) {
+                badgeClass = 'finishing-pad';
+                badgeIcon = 'fa-sparkles';
+                statusText = I18nManager.t('finishingPadQc') || 'FINISHING PAD (QC)';
+                positionBadgeHtml = `<span class="queue-pos-badge qc"><i class="fa-solid fa-sparkles"></i> Finishing Pad (QC)</span>`;
+            } else if (status === 'washing') {
                 badgeClass = 'washing';
                 badgeIcon = 'fa-spinner fa-spin';
                 statusText = I18nManager.t('statusWashing') || 'WASHING';
@@ -11116,7 +11348,14 @@ class PosApp {
             }
 
             let nextActionBtn = '';
-            if (isAtFinishingPad) {
+            if (isInBay && !isMechanicalWorking) {
+                const bName = assignedBay?.bay_name || (assignedBayId ? ('Bay ' + assignedBayId) : 'Wash Bay');
+                nextActionBtn = `
+                    <button type="button" class="btn btn-outline btn-sm" style="border-color: #bbf7d0; color: #166534; font-weight: 700; background: #ffffff;" data-action="finish-bay-prompt" data-bay-id="${assignedBayId || ''}" data-order-id="${ord.id || 0}" data-order-number="${this.escapeHtml(ord.order_number)}" data-plate="${this.escapeHtml(ord.plate_number)}" data-role="cashier" data-bay-name="${this.escapeHtml(bName)}">
+                        <i class="fa-solid fa-circle-check"></i> ${I18nManager.t('completeWashQc') || 'Complete Wash & QC'}
+                    </button>
+                `;
+            } else if (isAtFinishingPad) {
                 nextActionBtn = `
                     <button type="button" class="btn btn-sm btn-action-assign" data-action="pass-qc" data-order-number="${this.escapeHtml(ord.order_number)}" data-order-id="${ord.id || 0}" data-plate="${this.escapeHtml(ord.plate_number)}">
                         <i class="fa-solid fa-clipboard-check"></i> ${I18nManager.t('passQcHandover') || 'Pass QC & Handover'}
@@ -11128,11 +11367,11 @@ class PosApp {
                         <i class="fa-solid fa-check"></i> ${I18nManager.t('finishService') || 'Finish Service'}
                     </button>
                 `;
-            } else if (isInBay || status === 'washing') {
+            } else if (status === 'washing') {
                 const bName = assignedBay?.bay_name || (assignedBayId ? ('Bay ' + assignedBayId) : 'Wash Bay');
                 nextActionBtn = `
-                    <button type="button" class="btn btn-outline btn-sm" style="border-color: #bbf7d0; color: #166534; font-weight: 700; background: #ffffff;" data-action="finish-bay-prompt" data-bay-id="${assignedBayId || ''}" data-order-id="${ord.id || 0}" data-order-number="${this.escapeHtml(ord.order_number)}" data-plate="${this.escapeHtml(ord.plate_number)}" data-role="washer" data-bay-name="${this.escapeHtml(bName)}">
-                        <i class="fa-solid fa-check"></i> ${I18nManager.t('finishWash') || 'Finish'}
+                    <button type="button" class="btn btn-outline btn-sm" style="border-color: #bbf7d0; color: #166534; font-weight: 700; background: #ffffff;" data-action="finish-bay-prompt" data-bay-id="${assignedBayId || ''}" data-order-id="${ord.id || 0}" data-order-number="${this.escapeHtml(ord.order_number)}" data-plate="${this.escapeHtml(ord.plate_number)}" data-role="cashier" data-bay-name="${this.escapeHtml(bName)}">
+                        <i class="fa-solid fa-circle-check"></i> ${I18nManager.t('completeWashQc') || 'Complete Wash & QC'}
                     </button>
                 `;
             } else if (status === 'waiting') {
@@ -11182,6 +11421,10 @@ class PosApp {
             const servicesChipsHtml = rawServices.length > 0
                 ? rawServices.map(s => `<span class="queue-service-chip"><i class="fa-solid fa-check"></i> ${this.escapeHtml(s)}</span>`).join('')
                 : `<span class="queue-service-chip is-muted">${I18nManager.t('noServicesSelected') || 'Standard Wash & Service'}</span>`;
+            const inBayElapsed = Number(ord.in_bay_minutes ?? assignedBay?.in_bay_minutes ?? 0);
+            const workTimeHtml = isInBay
+                ? `<span style="font-size:0.7rem;color:var(--text-muted);"><i class="fa-regular fa-clock"></i> ${inBayElapsed} min in bay</span>`
+                : (qItem?.wait_minutes != null ? `<span style="font-size:0.7rem;color:var(--text-muted);"><i class="fa-regular fa-clock"></i> ${Number(qItem.wait_minutes)} min waiting</span>` : '');
 
             // Common action buttons markup
             const actionButtonsHtml = `
@@ -11250,6 +11493,7 @@ class PosApp {
                     <td class="col-status">
                         <div style="display: flex; flex-direction: column; gap: 2px; align-items: flex-start; white-space: nowrap;">
                             <span class="queue-badge ${badgeClass}" style="white-space: nowrap !important; font-size: 0.72rem !important; padding: 2px 7px !important;"><i class="fa-solid ${badgeIcon}"></i> <span>${statusText}</span></span>
+                            ${workTimeHtml}
                             ${pendingBadgeHtml}
                             ${receiptPendingBadge}
                         </div>
@@ -14736,7 +14980,7 @@ class PosApp {
         });
     }
 
-    static showAppConfirm(message, title = null) {
+    static showAppConfirm(message, title = null, buttonLabels = null) {
         return new Promise((resolve) => {
             const modal = document.getElementById('modalAppConfirm');
             const msgEl = document.getElementById('appConfirmMessage');
@@ -14751,6 +14995,8 @@ class PosApp {
 
             const isKm = (I18nManager.getLang() === 'km');
             const defaultTitle = isKm ? 'ការបញ្ជាក់' : 'Confirmation';
+            const originalOkLabel = okBtn?.textContent;
+            const originalCancelLabel = cancelBtn?.textContent;
             if (titleEl) titleEl.textContent = title || defaultTitle;
             if (msgEl) msgEl.textContent = message || '';
 
@@ -14759,6 +15005,8 @@ class PosApp {
                 okBtn?.removeEventListener('click', handleOk);
                 cancelBtn?.removeEventListener('click', handleCancel);
                 document.removeEventListener('keydown', handleKey);
+                if (okBtn && originalOkLabel !== undefined) okBtn.textContent = originalOkLabel;
+                if (cancelBtn && originalCancelLabel !== undefined) cancelBtn.textContent = originalCancelLabel;
                 resolve(result);
             };
 
@@ -14787,6 +15035,8 @@ class PosApp {
             document.addEventListener('keydown', handleKey);
 
             I18nManager.applyToDOM();
+            if (okBtn && buttonLabels?.confirmLabel) okBtn.textContent = buttonLabels.confirmLabel;
+            if (cancelBtn && buttonLabels?.cancelLabel) cancelBtn.textContent = buttonLabels.cancelLabel;
             modal.classList.add('open');
             setTimeout(() => okBtn?.focus(), 60);
         });
@@ -17415,6 +17665,9 @@ class PosApp {
                 await this.renderMechanicScreen();
             } else {
                 await this.fetchBaysAndQueue(true);
+                if (document.getElementById('queueGrid')) {
+                    await this.renderJobQueue(true);
+                }
             }
 
             // Refresh wait times from back office

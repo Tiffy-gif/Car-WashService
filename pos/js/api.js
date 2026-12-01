@@ -264,6 +264,10 @@ class PosApi {
         return await this.request('create_order', orderData, { idempotencyKey });
     }
 
+    static async getActiveServiceVisit(plateNumber) {
+        return await this.request('get_active_service_visit', { plate_number: plateNumber });
+    }
+
     static async markReceiptPrinted(orderId, orderNumber = '') {
         return await this.request('mark_receipt_printed', { order_id: orderId, order_number: orderNumber });
     }
@@ -748,6 +752,14 @@ class PosApi {
         const user = PosStorage.getUser();
         const sid = staffId || user?.id || null;
         return await this.request('get_washer_jobs', { staff_id: sid });
+    }
+
+    static async updateWasherStep(bayId, orderId, operation) {
+        return await this.request('washer_step', { bay_id: bayId, order_id: orderId, operation });
+    }
+
+    static async handoverWasherJobToTech(bayId, orderId) {
+        return await this.request('washer_handover_tech', { bay_id: bayId, order_id: orderId });
     }
 
     /**
