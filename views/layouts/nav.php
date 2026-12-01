@@ -290,7 +290,7 @@ foreach ($rawMenuGroups as $grp) {
     }
 }
 ?>
-<aside class="sidebar" id="appSidebar" data-accordion="false">
+<aside class="sidebar" id="appSidebar" data-accordion="true">
     <!-- Desktop Sidebar Toggle Button (30px round button centered on horizontal divider line) -->
     <button type="button" id="sidebarToggleBtn" class="sidebar-toggle-btn" aria-label="Collapse side menu" title="Collapse menu" style="position: absolute; right: -15px; top: 55px; width: 30px; height: 30px; border-radius: 50%; background: var(--bg-surface); border: 1px solid var(--border); box-shadow: 0 2px 6px rgba(0,0,0,0.1); color: var(--text-muted); cursor: pointer; display: flex; align-items: center; justify-content: center; z-index: 50; padding: 0;">
         <i class="fa-solid fa-chevron-left" id="sidebarToggleIcon" style="font-size: 11px;"></i>

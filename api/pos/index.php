@@ -1557,17 +1557,44 @@ if ($action === 'create_order') {
     $vehicleType = trim($inputData['vehicle_type'] ?? $_POST['vehicle_type'] ?? 'small_car');
     $vehicleId = !empty($inputData['vehicle_id']) ? (int)$inputData['vehicle_id'] : (!empty($_POST['vehicle_id']) ? (int)$_POST['vehicle_id'] : null);
 
+    // Parse items before creating a vehicle so invalid service/customer requests
+    // are rejected without leaving partial customer or vehicle records behind.
+    $items = $inputData['items'] ?? [];
+    if (empty($items) && isset($_POST['items'])) {
+        $items = json_decode($_POST['items'], true) ?: [];
+    }
+    if (empty($items) || !is_array($items)) {
+        http_response_code(400);
+        echo json_encode(['success' => false, 'error' => 'At least one service or product item must be selected']);
+        exit;
+    }
+    $containsService = false;
+    foreach ($items as $item) {
+        if (!is_array($item)) {
+            continue;
+        }
+        $itemType = $item['type'] ?? 'service';
+        if (in_array($itemType, ['service', 'repair'], true)) {
+            $containsService = true;
+            break;
+        }
+    }
+
+    $hasSelectedRegisteredCustomer = false;
     if ($customerId) {
         $cLookup = $pdo->prepare("SELECT name, phone FROM customers WHERE id = ?");
         $cLookup->execute([$customerId]);
         $cFound = $cLookup->fetch(PDO::FETCH_ASSOC);
         if ($cFound) {
+            $hasSelectedRegisteredCustomer = true;
             if ($customerName === '' || $customerName === 'Walk-in Guest') {
                 $customerName = $cFound['name'];
             }
             if ($customerPhone === '') {
                 $customerPhone = (string)($cFound['phone'] ?? '');
             }
+        } else {
+            $customerId = null;
         }
     }
     if ($customerName === '') {
@@ -1583,6 +1610,16 @@ if ($action === 'create_order') {
     $validVehicleTypes = ['motorbike', 'small_car', 'suv_pickup', 'van_truck'];
     if (!in_array($vehicleType, $validVehicleTypes, true)) {
         $vehicleType = 'small_car';
+    }
+
+    if ($containsService && !$hasSelectedRegisteredCustomer) {
+        http_response_code(422);
+        echo json_encode([
+            'success' => false,
+            'error' => 'REGISTERED_CUSTOMER_REQUIRED',
+            'message' => 'Select or add a registered customer before adding services.'
+        ]);
+        exit;
     }
 
     // Status Validation: New orders entering queue are always 'waiting' unless actively washing or finished
@@ -1617,18 +1654,6 @@ if ($action === 'create_order') {
                 ->execute([$customerId, $plateNumber, $vehicleType]);
             $vehicleId = (int)$pdo->lastInsertId();
         }
-    }
-
-    // Items array
-    $items = $inputData['items'] ?? [];
-    if (empty($items) && isset($_POST['items'])) {
-        $items = json_decode($_POST['items'], true) ?: [];
-    }
-
-    if (empty($items)) {
-        http_response_code(400);
-        echo json_encode(['success' => false, 'error' => 'At least one service or product item must be selected']);
-        exit;
     }
 
     $pointsToRedeem = max(0, (int)($inputData['points_redeemed'] ?? $_POST['points_redeemed'] ?? 0));
@@ -1953,6 +1978,24 @@ if ($action === 'create_order') {
     // BEGIN ATOMIC TRANSACTION
     $pdo->beginTransaction();
     try {
+        // Orders containing services enter the live workflow queue immediately.
+        // Serialize that admission with bay assignments and reject duplicate plates.
+        if ($containsService) {
+            BayManager::lockCarPlacementState($pdo);
+            $existingLocation = BayManager::findActivePlateLocation($pdo, $plateNumber);
+            if ($existingLocation) {
+                $pdo->rollBack();
+                http_response_code(409);
+                echo json_encode([
+                    'success' => false,
+                    'error' => $existingLocation['type'] === 'bay' ? 'CAR_ALREADY_IN_BAY' : 'CAR_ALREADY_IN_QUEUE',
+                    'message' => $existingLocation['message'],
+                    'location' => $existingLocation
+                ]);
+                exit;
+            }
+        }
+
         // Aggregate product quantities to verify stock
         $productQuantities = [];
         foreach ($items as $it) {
@@ -3336,7 +3379,7 @@ if ($action === 'assign_bay' || $action === 'assign_car_to_bay') {
     );
 
     if (!$res['success']) {
-        if ($res['error'] === 'BAY_ALREADY_TAKEN') {
+        if (in_array($res['error'], ['BAY_ALREADY_TAKEN', 'CAR_ALREADY_IN_BAY', 'CAR_ALREADY_IN_QUEUE'], true)) {
             http_response_code(409); // Conflict
         } elseif ($res['error'] === 'RECEIPT_REQUIRED') {
             http_response_code(422); // Unprocessable Entity
@@ -3772,9 +3815,9 @@ if ($action === 'cancel_order') {
 
         // 5b. Reverse oil change log and restore vehicle mileage/date if applicable
         try {
-            require_once dirname(__DIR__) . '/core/OilCare.php';
+            require_once dirname(__DIR__, 2) . '/core/OilCare.php';
             OilCare::reverseOilChangeForOrder($pdo, $id, $fullReason);
-        } catch (Exception $e) {
+        } catch (Throwable $e) {
             error_log("OilCare reversal error on cancel_order in POS API: " . $e->getMessage());
         }
 
@@ -6122,9 +6165,24 @@ if ($action === 'appointment_arrived') {
         exit;
     }
 
+    $plate = strtoupper(trim($appt['plate_number']));
+    $pdo->beginTransaction();
+    BayManager::lockCarPlacementState($pdo);
+    $existingLocation = BayManager::findActivePlateLocation($pdo, $plate);
+    if ($existingLocation) {
+        $pdo->rollBack();
+        http_response_code(409);
+        echo json_encode([
+            'success' => false,
+            'error' => $existingLocation['type'] === 'bay' ? 'CAR_ALREADY_IN_BAY' : 'CAR_ALREADY_IN_QUEUE',
+            'message' => $existingLocation['message'],
+            'location' => $existingLocation
+        ]);
+        exit;
+    }
+
     $pdo->prepare("UPDATE appointments SET status = 'arrived' WHERE id = ?")->execute([$appointmentId]);
 
-    $plate = strtoupper(trim($appt['plate_number']));
     $ordStmt = $pdo->prepare("SELECT id FROM orders WHERE plate_number = ? AND DATE(created_at) = CURRENT_DATE() AND status IN ('waiting', 'washing') LIMIT 1");
     $ordStmt->execute([$plate]);
     $existingOrderId = $ordStmt->fetchColumn();
@@ -6172,6 +6230,13 @@ if ($action === 'appointment_arrived') {
     }
 
     $arrivalResult = BayManager::markCustomerArrived($pdo, $orderId, (int)$stfUser['id'], (string)$stfUser['full_name'], (string)$stfUser['effective_role']);
+    if (empty($arrivalResult['success'])) {
+        $pdo->rollBack();
+        http_response_code(409);
+        echo json_encode($arrivalResult);
+        exit;
+    }
+    $pdo->commit();
 
     echo json_encode([
         'success' => true,

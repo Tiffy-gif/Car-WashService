@@ -508,6 +508,17 @@ function closeWasherFinishModal() {
 document.addEventListener('keydown', function(e) {
     if (e.key === 'Escape') closeWasherFinishModal();
 });
+document.querySelectorAll('form').forEach(function(form) {
+    if (form.querySelector('input[name="action"][value="assign_bay"]')) {
+        form.addEventListener('submit', function() {
+            const submitButton = form.querySelector('button[type="submit"], input[type="submit"]');
+            if (submitButton) {
+                submitButton.disabled = true;
+                submitButton.setAttribute('aria-busy', 'true');
+            }
+        });
+    }
+});
 </script>
 
 <?php include dirname(__DIR__) . '/layouts/footer.php'; ?>

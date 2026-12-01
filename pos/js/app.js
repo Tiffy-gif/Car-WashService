@@ -1041,8 +1041,6 @@ class PosApp {
             clearBtn.style.display = q ? 'inline-flex' : 'none';
         }
 
-        if (!cards.length) return;
-
         let visibleCount = 0;
         cards.forEach(card => {
             if (!q) {
@@ -1077,6 +1075,11 @@ class PosApp {
             }
         });
 
+        // Hide catalog-level empty messages while searching and restore them on clear.
+        catalogGrid?.querySelectorAll('.pos-catalog-empty-state').forEach((state) => {
+            state.style.display = q ? 'none' : '';
+        });
+
         // Handle Empty State Notice inside catalog grid
         let emptyState = document.getElementById('posCatalogSearchEmpty');
         if (visibleCount === 0 && q) {
@@ -1096,6 +1099,18 @@ class PosApp {
                         <i class="fa-solid fa-rotate-left"></i> ${isKm ? 'សម្អាតការស្វែងរក' : 'Clear search'}
                     </button>
                 `;
+                const catalog = PosStorage.getCatalog() || {};
+                const serviceSearchMatch = this.isWalkInGuestSelected() && (catalog.services || []).some((service) => {
+                    if (!this.itemMatchesCategory(service, 'service')) return false;
+                    return [service.name_en, service.name_km, service.category, service.id]
+                        .some(value => String(value || '').toLowerCase().includes(q));
+                });
+                if (serviceSearchMatch) {
+                    const title = emptyState.querySelector('.pos-search-empty-title');
+                    const description = emptyState.querySelector('.pos-search-empty-desc');
+                    if (title) title.textContent = 'Please select a customer to see services.';
+                    if (description) description.textContent = 'Select or add a customer before searching for services.';
+                }
                 emptyState.style.display = 'flex';
             }
         } else if (emptyState) {
@@ -1724,6 +1739,10 @@ class PosApp {
 
         // Bottom Dock Actions (Quick Service, Hold Order)
         document.getElementById('btnQuickService')?.addEventListener('click', () => {
+            if (!this.hasRegisteredCustomer()) {
+                this.requireRegisteredCustomerForServices();
+                return;
+            }
             const catalog = PosStorage.getCatalog();
             const washSvc = catalog?.services?.find(s => !PosApp.isMechanicalService(s)) || catalog?.services?.[0];
             if (washSvc) {
@@ -4416,44 +4435,6 @@ class PosApp {
     // ========================================================
     // CATALOG & VEHICLE PRICING (REQUIREMENTS 1, 2, 3, 5, 6)
     // ========================================================
-    static cardPressTimer = null;
-    static cardPressTriggered = false;
-    static cardPressStartPos = null;
-
-    static handleCardPressStart(e, id) {
-        this.cardPressTriggered = false;
-        const clientX = e.touches ? e.touches[0].clientX : e.clientX;
-        const clientY = e.touches ? e.touches[0].clientY : e.clientY;
-        this.cardPressStartPos = { x: clientX, y: clientY };
-
-        clearTimeout(this.cardPressTimer);
-        this.cardPressTimer = setTimeout(() => {
-            this.cardPressTriggered = true;
-            this.openProductImageModal(id);
-        }, 480);
-    }
-
-    static handleCardPressMove(e) {
-        if (!this.cardPressStartPos) return;
-        const clientX = e.touches ? e.touches[0].clientX : e.clientX;
-        const clientY = e.touches ? e.touches[0].clientY : e.clientY;
-        const dx = Math.abs(clientX - this.cardPressStartPos.x);
-        const dy = Math.abs(clientY - this.cardPressStartPos.y);
-        if (dx > 10 || dy > 10) {
-            clearTimeout(this.cardPressTimer);
-        }
-    }
-
-    static handleCardPressEnd(e) {
-        clearTimeout(this.cardPressTimer);
-        this.cardPressStartPos = null;
-    }
-
-    static handleCardPressCancel(e) {
-        clearTimeout(this.cardPressTimer);
-        this.cardPressStartPos = null;
-    }
-
     static toggleShowPictures() {
         const staffId = this.currentUser?.id || this.currentUser?.username;
         const cur = PosStorage.getShowPictures(staffId);
@@ -5001,7 +4982,9 @@ class PosApp {
 
         // 1. Services
         const services = catalog.services || [];
+        const showServices = !this.isWalkInGuestSelected();
         services.forEach(svc => {
+            if (!showServices) return;
             if (!this.itemMatchesCategory(svc, 'service')) return;
 
             const priceObj = matrix[svc.id]?.[vtype] || { usd: 3.00, khr: 12300 };
@@ -5032,13 +5015,7 @@ class PosApp {
                     <div class="pos-item-card card-picture-mode"
                          data-svc-id="${svc.id}"
                          data-category="${this.escapeHtml(svc.category || '')}"
-                         onclick="PosApp.addServiceToCart(${svc.id})"
-                         onmousedown="PosApp.handleCardPressStart(event, 'svc_${svc.id}')"
-                         onmouseup="PosApp.handleCardPressEnd(event)"
-                         onmouseleave="PosApp.handleCardPressCancel(event)"
-                         ontouchstart="PosApp.handleCardPressStart(event, 'svc_${svc.id}')"
-                         ontouchend="PosApp.handleCardPressEnd(event)"
-                         ontouchmove="PosApp.handleCardPressMove(event)">
+                         onclick="PosApp.addServiceToCart(${svc.id})">
                         ${svcBadgeHtml}
                         <span class="card-tag-status duration"><i class="fa-solid fa-circle text-success" style="font-size: 0.45rem;"></i> ${svc.duration_min || 20}m</span>
                         <span class="service-wait-time-badge" data-service-id="${svc.id}" style="display: ${waitDisplay};"><i class="fa-regular fa-clock"></i> ${svcWaitText || ''}</span>
@@ -5151,13 +5128,7 @@ class PosApp {
                          data-prod-id="${prod.id}"
                          data-category="${this.escapeHtml(prod.category || '')}"
                          data-brand="${this.escapeHtml(prod.brand || '')}"
-                         onclick="PosApp.addProductToCart(${prod.id})"
-                         onmousedown="PosApp.handleCardPressStart(event, ${prod.id})"
-                         onmouseup="PosApp.handleCardPressEnd(event)"
-                         onmouseleave="PosApp.handleCardPressCancel(event)"
-                         ontouchstart="PosApp.handleCardPressStart(event, ${prod.id})"
-                         ontouchend="PosApp.handleCardPressEnd(event)"
-                         ontouchmove="PosApp.handleCardPressMove(event)">
+                         onclick="PosApp.addProductToCart(${prod.id})">
                         <span class="card-tag-type ${isSpare ? 'part' : 'product'}">${isSpare ? 'PART' : 'PRODUCT'}</span>
                         ${stockStatusBadge}
                         <div class="item-card-media-box">
@@ -5226,6 +5197,17 @@ class PosApp {
             }
         });
 
+        if (html === '' && !showServices &&
+            services.some(service => this.itemMatchesCategory(service, 'service')) &&
+            !products.some(product => this.itemMatchesCategory(product, 'product'))) {
+            html = `
+                <div class="pos-catalog-empty-state" style="grid-column: 1 / -1; text-align: center; padding: 3rem; color: var(--text-muted);">
+                    <i class="fa-solid fa-user-check" style="font-size: 2.2rem; display: block; margin-bottom: 0.6rem; opacity: 0.55;"></i>
+                    <p style="font-size: 0.95rem; font-weight: 600; line-height: 1.5;">Please select a customer to see services.</p>
+                </div>
+            `;
+        }
+
         if (html === '') {
             const noItemsText = (I18nManager.getLang() === 'km') ? 'មិនមានសេវាកម្ម ឬទំនិញក្នុងក្រុមនេះទេ' : 'No items found in this category';
             html = `
@@ -5237,6 +5219,10 @@ class PosApp {
         }
 
         grid.innerHTML = html;
+        const firstCatalogChild = grid.firstElementChild;
+        if (firstCatalogChild && !firstCatalogChild.classList.contains('pos-item-card')) {
+            firstCatalogChild.classList.add('pos-catalog-empty-state');
+        }
         this.updateCatalogCartBadges();
 
         // Re-apply active search filter if search input has text
@@ -5303,9 +5289,30 @@ class PosApp {
     // ========================================================
     // CART OPERATIONS
     // ========================================================
+    static hasRegisteredCustomer() {
+        const customerId = Number(this.currentCustomer?.customer_id || 0);
+        return Number.isInteger(customerId) && customerId > 0;
+    }
+
+    static isWalkInGuestSelected() {
+        return this.currentCustomer?.is_walk_in_guest === true;
+    }
+
+    static cartContainsServices() {
+        return (this.cart || []).some(item => ['service', 'repair'].includes(item.type));
+    }
+
+    static requireRegisteredCustomerForServices() {
+        this.showToastNotice(
+            'Choose or add a registered customer before adding a service.',
+            'warning'
+        );
+        this.openCustomerSelectModal();
+    }
+
     static addServiceToCart(serviceId) {
-        if (this.cardPressTriggered) {
-            this.cardPressTriggered = false;
+        if (!this.hasRegisteredCustomer()) {
+            this.requireRegisteredCustomerForServices();
             return;
         }
 
@@ -5367,11 +5374,6 @@ class PosApp {
     }
 
     static addProductToCart(productId) {
-        if (this.cardPressTriggered) {
-            this.cardPressTriggered = false;
-            return;
-        }
-
         const catalog = PosStorage.getCatalog();
         if (!catalog) return;
 
@@ -5767,8 +5769,8 @@ class PosApp {
         await this.openChooseBayModal(orderId, plateNumber);
     }
 
-    static async handleAssignBayOneTapFromModal(bayId, orderId, plate, bayName) {
-        await this.handleAssignBayOneTap(bayId, orderId, plate, bayName);
+    static async handleAssignBayOneTapFromModal(bayId, orderId, plate, bayName, triggerButton = null) {
+        await this.handleAssignBayOneTap(bayId, orderId, plate, bayName, triggerButton);
         const modal = document.getElementById('modalQueue');
         if (modal && modal.classList.contains('open')) {
             await this.refreshQueueModal();
@@ -5847,7 +5849,7 @@ class PosApp {
                                 <button type="button" class="btn btn-success btn-sm btn-bay-onetap-assign"
                                     style="margin-top: 6px; padding: 4px 8px; font-size: 0.73rem; font-weight: 700; width: 100%; border-radius: 6px; background: #16a34a; border-color: #16a34a; color: #ffffff; display: flex; align-items: center; justify-content: center; gap: 5px; cursor: pointer; transition: all 0.15s ease;"
                                     title="Assign next waiting vehicle (${this.escapeHtml(nextPlate)}) to ${this.escapeHtml(bayName)}"
-                                    onclick="event.stopPropagation(); PosApp.handleAssignBayOneTapFromModal(${bay.id}, ${nextOrderId}, '${this.escapeHtml(nextPlate)}', '${this.escapeHtml(bayName)}')">
+                                    onclick="event.stopPropagation(); PosApp.handleAssignBayOneTapFromModal(${bay.id}, ${nextOrderId}, '${this.escapeHtml(nextPlate)}', '${this.escapeHtml(bayName)}', event.currentTarget)">
                                     <i class="fa-solid fa-play" style="font-size: 0.65rem;"></i>
                                     <span>Assign: <strong>${this.escapeHtml(nextPlate)}</strong></span>
                                 </button>
@@ -7438,7 +7440,16 @@ class PosApp {
         dropdown.classList.add('open');
     }
 
-    static selectCustomer(plate, name, phone, vehicleType, customerId = null, vehicleId = null, loyaltyPoints = null) {
+    static selectCustomer(plate, name, phone, vehicleType, customerId = null, vehicleId = null, loyaltyPoints = null, isWalkInGuest = false) {
+        const isRegisteredCustomer = Number.isInteger(Number(customerId)) && Number(customerId) > 0;
+        if (this.cartContainsServices() && !isRegisteredCustomer) {
+            this.showToastNotice(
+                'Remove services from the cart before switching to Walk-in Guest.',
+                'warning'
+            );
+            return false;
+        }
+
         const prevCid = this.currentCustomer?.customer_id;
         if (prevCid !== customerId || !customerId) {
             this.pointsApplied = false;
@@ -7465,6 +7476,7 @@ class PosApp {
             vehicle_type: vehicleType || this.selectedVehicleType,
             customer_id: customerId,
             vehicle_id: vehicleId,
+            is_walk_in_guest: isWalkInGuest === true,
             loyalty_points: (pts !== undefined ? pts : 0)
         };
 
@@ -7508,8 +7520,9 @@ class PosApp {
                 btn.classList.toggle('active', btn.getAttribute('data-vtype') === vehicleType);
             });
             this.updateVehiclePricesInCart();
-            this.renderCatalog();
         }
+
+        this.renderCatalog();
 
         // Vehicle Recognition - Load Customer & Vehicle Profile (Requirement 4)
         this.loadVehicleProfile(cleanPlate);
@@ -7517,16 +7530,25 @@ class PosApp {
         // Update GOTPOS Customer Card Header & Refresh Cart
         this.updateGotposCustomerCard();
         this.renderCart();
+        return true;
     }
 
     static setCustomerToWalkIn() {
         const plateInp = document.getElementById('custPlateInput') || document.getElementById('custSearchInput');
         const typedPlate = (plateInp?.value || '').trim();
         const plate = typedPlate ? typedPlate.toUpperCase() : ('W-' + Math.floor(1000 + Math.random() * 9000));
-        this.selectCustomer(plate, 'Walk-in Guest', '', this.selectedVehicleType);
+        this.selectCustomer(plate, 'Walk-in Guest', '', this.selectedVehicleType, null, null, null, true);
     }
 
     static resetCustomer() {
+        if (this.cartContainsServices()) {
+            this.showToastNotice(
+                'Remove services from the cart before switching to Walk-in Guest.',
+                'warning'
+            );
+            return false;
+        }
+
         this.currentCustomer = null;
         this.isLongWaitBannerDismissed = false;
         const longWaitBanner = document.getElementById('cartLongWaitBanner');
@@ -7571,6 +7593,7 @@ class PosApp {
 
         // Reset GOTPOS Customer Card Header & Refresh Cart
         this.updateGotposCustomerCard();
+        this.renderCatalog();
         this.renderCart();
     }
 
@@ -7661,7 +7684,7 @@ class PosApp {
             btnUseSearchPlate.addEventListener('click', () => {
                 const q = (this.savedCustQuery || '').trim().toUpperCase();
                 if (q) {
-                    this.selectCustomer(q, 'Walk-in Guest', '', this.selectedVehicleType);
+                    this.selectCustomer(q, 'Walk-in Guest', '', this.selectedVehicleType, null, null, null, true);
                     this.closeCustomerSelectModal();
                 }
             });
@@ -7821,6 +7844,15 @@ class PosApp {
         const avatarEl = document.getElementById('gotposCustAvatar');
         const btnReset = document.getElementById('btnGotposResetCustomer');
         const isKm = (I18nManager.getLang() === 'km');
+        const showServices = !this.isWalkInGuestSelected();
+        const quickServiceButton = document.getElementById('btnQuickService');
+        const dockHint = document.querySelector('#posBottomDock .dock-hint-badge span');
+        if (quickServiceButton) quickServiceButton.style.display = showServices ? '' : 'none';
+        if (dockHint) {
+            dockHint.textContent = showServices
+                ? 'Select a service or product and add it to the cart.'
+                : 'Select a product and add it to the cart.';
+        }
 
         if (!this.currentCustomer || !this.currentCustomer.name || this.currentCustomer.name === 'Walk-in Guest') {
             if (nameDisplay) nameDisplay.textContent = isKm ? 'ភ្ញៀវទូទៅ' : 'Walk-in Guest';
@@ -8408,6 +8440,10 @@ class PosApp {
 
         // Validate Customer Intake (License plate required for wash services)
         const hasServices = (this.cart || []).some(it => it.type === 'service');
+        if (this.cartContainsServices() && !this.hasRegisteredCustomer()) {
+            this.requireRegisteredCustomerForServices();
+            return;
+        }
         const plateInp = document.getElementById('custPlateInput') || document.getElementById('custSearchInput');
         let rawPlate = (plateInp?.value || this.currentCustomer?.plate || '').trim().toUpperCase();
 
@@ -9940,7 +9976,7 @@ class PosApp {
                             <i class="fa-solid fa-arrow-down-to-bracket"></i>
                             <span>${I18nManager.t('dropCarHere') || 'Drop car here to assign'}</span>
                         </div>
-                        <button type="button" class="btn-assign-next" ${!this.isOnline ? 'disabled title="Offline"' : ''} onclick="PosApp.handleAssignBayOneTap(${bay.id}, ${nextCar.order_id}, '${this.escapeHtml(nextCar.plate_number)}', '${this.escapeHtml(bay.bay_name)}')">
+                        <button type="button" class="btn-assign-next" ${!this.isOnline ? 'disabled title="Offline"' : ''} onclick="PosApp.handleAssignBayOneTap(${bay.id}, ${nextCar.order_id}, '${this.escapeHtml(nextCar.plate_number)}', '${this.escapeHtml(bay.bay_name)}', event.currentTarget)">
                             <i class="fa-solid fa-play"></i> <span>${assignTitle}: <strong>${this.escapeHtml(nextCar.plate_number)}</strong></span>
                         </button>
                     `;
@@ -10087,7 +10123,7 @@ class PosApp {
                 const btnText = nextCar ? `${I18nManager.t('assignNextCar') || 'Put Next Car'}: ${this.escapeHtml(nextCar.plate_number)}` : (I18nManager.t('waitingForVehicles') || 'Waiting for vehicles');
                 actionHtml = `
                     <div class="bay-actions-row">
-                        <button type="button" class="btn-pullin-action ${nextCar ? 'btn-pullin-ready' : 'btn-pullin-empty'}" ${!nextCar || !this.isOnline ? 'disabled' : ''} onclick="PosApp.handleWasherAssignBay(${bay.id}, ${nextCar ? nextCar.order_id : 0}, '${nextCar ? this.escapeHtml(nextCar.plate_number) : ''}', '${this.escapeHtml(bay.bay_name)}')">
+                        <button type="button" class="btn-pullin-action ${nextCar ? 'btn-pullin-ready' : 'btn-pullin-empty'}" ${!nextCar || !this.isOnline ? 'disabled' : ''} onclick="PosApp.handleWasherAssignBay(${bay.id}, ${nextCar ? nextCar.order_id : 0}, '${nextCar ? this.escapeHtml(nextCar.plate_number) : ''}', '${this.escapeHtml(bay.bay_name)}', event.currentTarget)">
                             <i class="fa-solid ${nextCar ? 'fa-play' : 'fa-clock'} mr-1"></i> ${btnText}
                         </button>
                     </div>
@@ -10198,7 +10234,36 @@ class PosApp {
         container.innerHTML = html;
     }
 
-    static async handleAssignBayOneTap(bayId, orderId, plate, bayName) {
+    static bayAssignmentInFlight = new Set();
+
+    static async handleAssignBayOneTap(bayId, orderId, plate, bayName, triggerButton = null) {
+        const assignmentKey = String(orderId);
+        if (this.bayAssignmentInFlight.has(assignmentKey)) return;
+
+        this.bayAssignmentInFlight.add(assignmentKey);
+        const wasDisabled = triggerButton?.disabled ?? false;
+        const previousHtml = triggerButton?.innerHTML;
+        if (triggerButton) {
+            triggerButton.disabled = true;
+            triggerButton.dataset.assigning = 'true';
+            triggerButton.setAttribute('aria-busy', 'true');
+            triggerButton.innerHTML = '<i class="fa-solid fa-spinner fa-spin" aria-hidden="true"></i> Assigning…';
+        }
+
+        try {
+            return await this.performAssignBayOneTap(bayId, orderId, plate, bayName);
+        } finally {
+            this.bayAssignmentInFlight.delete(assignmentKey);
+            if (triggerButton?.isConnected) {
+                triggerButton.disabled = wasDisabled;
+                delete triggerButton.dataset.assigning;
+                triggerButton.removeAttribute('aria-busy');
+                if (previousHtml !== undefined) triggerButton.innerHTML = previousHtml;
+            }
+        }
+    }
+
+    static async performAssignBayOneTap(bayId, orderId, plate, bayName) {
         if (!this.isOnline) {
             this.showAppAlert(I18nManager.t('offlineAssignDisabled') || 'Offline: cannot assign bay while disconnected.');
             return;
@@ -10207,7 +10272,7 @@ class PosApp {
         const qcList = this.currentBaysData?.qc_queue || [];
         const isQc = qcList.some(q => parseInt(q.order_id) === parseInt(orderId));
         if (isQc) {
-            this.showAppAlert(`Vehicle ${plateNumber || ''} has already finished wash and is waiting for Quality Control on the Finishing Pad.`);
+            this.showAppAlert(`Vehicle ${plate || ''} has already finished wash and is waiting for Quality Control on the Finishing Pad.`);
             return;
         }
 
@@ -10383,8 +10448,8 @@ class PosApp {
         }
     }
 
-    static async handleWasherAssignBay(bayId, orderId, plate, bayName) {
-        await this.handleAssignBayOneTap(bayId, orderId, plate, bayName);
+    static async handleWasherAssignBay(bayId, orderId, plate, bayName, triggerButton = null) {
+        await this.handleAssignBayOneTap(bayId, orderId, plate, bayName, triggerButton);
         if (typeof this.renderWasherScreen === 'function') {
             await this.renderWasherScreen();
         }
@@ -12756,7 +12821,7 @@ class PosApp {
                 const bName = rawName.toLowerCase().startsWith('bay') ? rawName : `Bay ${rawName}`;
                 const pullText = isKm ? `ដាក់ចូល ${bName}` : `Pull into ${bName}`;
                 actionBtn = `
-                    <button type="button" class="btn-queue-pull ${btnClass}" ${!this.isOnline ? 'disabled title="Offline"' : ''} onclick="PosApp.handleWasherAssignBay(${firstFreeBay.id}, ${item.order_id}, '${this.escapeHtml(item.plate_number)}', '${this.escapeHtml(firstFreeBay.bay_name)}')">
+                    <button type="button" class="btn-queue-pull ${btnClass}" ${!this.isOnline ? 'disabled title="Offline"' : ''} onclick="PosApp.handleWasherAssignBay(${firstFreeBay.id}, ${item.order_id}, '${this.escapeHtml(item.plate_number)}', '${this.escapeHtml(firstFreeBay.bay_name)}', event.currentTarget)">
                         <i class="fa-solid fa-arrow-left mr-1"></i> ${pullText}
                     </button>
                 `;
@@ -17573,7 +17638,8 @@ class PosApp {
         }
         const usd = parseFloat(document.getElementById('cashMovementUsdInput')?.value || 0);
         const khr = parseInt(document.getElementById('cashMovementKhrInput')?.value || 0);
-        const rate = 4100;
+        const shift = this.activeShift || PosStorage.getCurrentShift();
+        const rate = parseInt(shift?.exchange_rate, 10) || this.getExchangeRate();
         const totalUsd = usd + (khr > 0 ? (khr / rate) : 0);
         const box = document.getElementById('cashMovementMgrAuthBox');
         if (box) {
@@ -17597,7 +17663,8 @@ class PosApp {
             return;
         }
 
-        const rate = 4100;
+        const shift = this.activeShift || PosStorage.getCurrentShift();
+        const rate = parseInt(shift?.exchange_rate, 10) || this.getExchangeRate();
         const totalUsd = usd + (khr > 0 ? (khr / rate) : 0);
         let mgrUser = '';
         let mgrPin = '';
@@ -17615,7 +17682,6 @@ class PosApp {
         if (btn) btn.disabled = true;
 
         try {
-            const shift = this.activeShift || PosStorage.getCurrentShift();
             const res = await PosApi.recordCashMovement({
                 type,
                 amountUsd: usd,
@@ -17648,7 +17714,7 @@ class PosApp {
                 }
 
                 // Refresh shift status
-                this.syncActiveShift();
+                await this.checkCashierShift();
             } else {
                 this.showAppAlert(res?.error || 'Failed to record cash movement.', 'danger', 'Error');
             }
@@ -17826,7 +17892,7 @@ class PosApp {
             const shift = this.activeShift || PosStorage.getCurrentShift();
             const res = await PosApi.cancelOrder(
                 this.selectedVoidOrder.id,
-                this.currentUser.id,
+                this.selectedVoidOrder.order_number,
                 reason,
                 mgrUser,
                 mgrPin
@@ -17852,9 +17918,19 @@ class PosApp {
                     });
                 }
 
-                // Refresh queue and sync
-                this.syncQueue();
-                this.syncActiveShift();
+                // The cancellation is already committed. Refresh dependent POS views
+                // without turning a refresh failure into a failed-void message.
+                try {
+                    await Promise.allSettled([
+                        this.refreshCatalogSilently(false),
+                        this.renderJobQueue(),
+                        this.renderTodayOrders(),
+                        this.renderDailyClose(),
+                        this.checkCashierShift()
+                    ]);
+                } catch (refreshError) {
+                    console.warn('Void completed, but one or more POS views could not refresh:', refreshError);
+                }
             } else {
                 this.showAppAlert(res?.error || 'Failed to void order.', 'danger', 'Error');
             }

@@ -10,7 +10,7 @@
  * - Never cache live streams or SSE
  */
 
-const POS_VERSION = 'v20261030_101';
+const POS_VERSION = 'v20261130_006';
 const CACHE_NAME = 'cw-pos-' + POS_VERSION;
 
 const APP_SHELL = [

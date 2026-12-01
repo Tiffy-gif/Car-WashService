@@ -1159,44 +1159,159 @@ class BayManager {
     }
 
     /**
+     * Lock the shared bay rows so assignment and queue admission serialize across
+     * orders, tabs, and staff devices in this single-site system.
+     */
+    public static function lockCarPlacementState(PDO $pdo): void {
+        if (!$pdo->inTransaction()) {
+            throw new LogicException('Car placement lock requires an active transaction.');
+        }
+
+        $forUpdate = ($pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'mysql') ? ' FOR UPDATE' : '';
+        $pdo->query('SELECT id FROM bays ORDER BY id' . $forUpdate)->fetchAll(PDO::FETCH_COLUMN);
+    }
+
+    public static function normalizePlateNumber(string $plateNumber): string {
+        $plate = mb_strtoupper(trim($plateNumber), 'UTF-8');
+        return preg_replace('/[^\\p{L}\\p{N}]/u', '', $plate) ?? '';
+    }
+
+    /** Find the current bay or today's active queue entry for a normalized plate. */
+    public static function findActivePlateLocation(PDO $pdo, string $plateNumber, ?int $excludeQueueOrderId = null): ?array {
+        $plateKey = self::normalizePlateNumber($plateNumber);
+        if ($plateKey === '') {
+            return null;
+        }
+
+        $forUpdate = ($pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'mysql' && $pdo->inTransaction()) ? ' FOR UPDATE' : '';
+        $bayRows = $pdo->query("
+            SELECT b.id AS bay_id, b.bay_number, b.bay_name, o.id AS order_id, o.plate_number
+            FROM bays b
+            JOIN orders o ON o.id = b.current_order_id
+            WHERE b.status = 'busy' AND b.current_order_id IS NOT NULL
+            ORDER BY b.bay_number ASC{$forUpdate}
+        ")->fetchAll(PDO::FETCH_ASSOC);
+
+        foreach ($bayRows as $row) {
+            if (self::normalizePlateNumber((string)$row['plate_number']) === $plateKey) {
+                $bayNumber = (int)$row['bay_number'];
+                return [
+                    'type' => 'bay',
+                    'order_id' => (int)$row['order_id'],
+                    'bay_id' => (int)$row['bay_id'],
+                    'bay_number' => $bayNumber,
+                    'bay_name' => (string)$row['bay_name'],
+                    'message' => "This car is already in Bay {$bayNumber}."
+                ];
+            }
+        }
+
+        $todayStart = self::getShopTodayStart($pdo);
+        $queueStmt = $pdo->prepare("
+            SELECT id AS order_id, plate_number
+            FROM orders
+            WHERE status IN ('waiting', 'washing')
+              AND (bay_id IS NULL OR bay_id = 0)
+              AND (is_active = 1 OR is_active IS NULL)
+              AND NOT (status = 'waiting' AND created_at < ?)
+            ORDER BY id ASC{$forUpdate}
+        ");
+        $queueStmt->execute([$todayStart]);
+        foreach ($queueStmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            if ($excludeQueueOrderId !== null && (int)$row['order_id'] === $excludeQueueOrderId) {
+                continue;
+            }
+            if (self::normalizePlateNumber((string)$row['plate_number']) === $plateKey) {
+                return [
+                    'type' => 'queue',
+                    'order_id' => (int)$row['order_id'],
+                    'message' => 'This car is already in the waiting queue.'
+                ];
+            }
+        }
+
+        return null;
+    }
+
+    /**
      * Mark an order as "Customer arrived" -> joins waiting queue in FIFO order.
      */
     public static function markCustomerArrived(PDO $pdo, int $orderId, int $userId, string $userName, string $userRole): array {
         self::ensureTables($pdo);
-
-        $stmt = $pdo->prepare("SELECT * FROM orders WHERE id = ?");
-        $stmt->execute([$orderId]);
-        $order = $stmt->fetch();
-
-        if (!$order) {
-            return ['success' => false, 'error' => 'ORDER_NOT_FOUND', 'message' => 'Order not found'];
+        $ownsTransaction = !$pdo->inTransaction();
+        if ($ownsTransaction) {
+            $pdo->beginTransaction();
         }
 
-        if (in_array($order['status'], ['cancelled'], true) || ($order['status'] === 'finished' && !empty($order['finished_at']) && $order['payment_status'] === 'paid')) {
-            return ['success' => false, 'error' => 'INVALID_STATUS', 'message' => 'Cannot mark arrived: Order is ' . $order['status']];
+        try {
+            self::lockCarPlacementState($pdo);
+            $forUpdate = ($pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'mysql') ? ' FOR UPDATE' : '';
+            $stmt = $pdo->prepare('SELECT * FROM orders WHERE id = ?' . $forUpdate);
+            $stmt->execute([$orderId]);
+            $order = $stmt->fetch(PDO::FETCH_ASSOC);
+
+            if (!$order) {
+                if ($ownsTransaction) $pdo->rollBack();
+                return ['success' => false, 'error' => 'ORDER_NOT_FOUND', 'message' => 'Order not found'];
+            }
+
+            if (in_array($order['status'], ['cancelled'], true) || ($order['status'] === 'finished' && !empty($order['finished_at']) && $order['payment_status'] === 'paid')) {
+                if ($ownsTransaction) $pdo->rollBack();
+                return ['success' => false, 'error' => 'INVALID_STATUS', 'message' => 'Cannot mark arrived: Order is ' . $order['status']];
+            }
+
+            $location = self::findActivePlateLocation($pdo, (string)$order['plate_number'], $orderId);
+            if ($location) {
+                if ($ownsTransaction) $pdo->rollBack();
+                return [
+                    'success' => false,
+                    'error' => $location['type'] === 'bay' ? 'CAR_ALREADY_IN_BAY' : 'CAR_ALREADY_IN_QUEUE',
+                    'message' => $location['message'],
+                    'location' => $location
+                ];
+            }
+
+            if (!empty($order['arrived_at']) && in_array($order['status'], ['waiting', 'washing'], true) && (empty($order['bay_id']) || (int)$order['bay_id'] === 0)) {
+                if ($ownsTransaction) $pdo->commit();
+                return [
+                    'success' => true,
+                    'message' => "Car {$order['plate_number']} is already in the waiting queue.",
+                    'order_id' => $orderId,
+                    'arrived_at' => $order['arrived_at'],
+                    'already_queued' => true
+                ];
+            }
+
+            $now = date('Y-m-d H:i:s');
+            $arrivedAt = $order['arrived_at'] ?: $now;
+
+            // One order gets one wash task, even when it contains multiple wash services.
+            self::ensureOrderTasks($pdo, $orderId);
+
+            $pdo->prepare("
+                UPDATE orders SET
+                    arrived_at = ?,
+                    status = CASE WHEN status IN ('draft', 'pending', 'paid') THEN 'waiting' ELSE status END
+                WHERE id = ?
+            ")->execute([$arrivedAt, $orderId]);
+
+            $pdo->prepare("
+                INSERT INTO bay_history (order_id, plate_number, action, performed_by, performed_by_name, performed_by_role, details, created_at)
+                VALUES (?, ?, 'arrived', ?, ?, ?, ?, ?)
+            ")->execute([
+                $orderId, $order['plate_number'], $userId, $userName, $userRole,
+                'Customer arrived. Car joined the queue.', $now
+            ]);
+
+            if ($ownsTransaction) {
+                $pdo->commit();
+            }
+        } catch (Throwable $e) {
+            if ($ownsTransaction && $pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            return ['success' => false, 'error' => 'ARRIVAL_FAILED', 'message' => $e->getMessage()];
         }
-
-        $now = date('Y-m-d H:i:s');
-        $arrivedAt = $order['arrived_at'] ?: $now;
-
-        // Ensure tasks exist
-        self::ensureOrderTasks($pdo, $orderId);
-
-        $pdo->prepare("
-            UPDATE orders SET
-                arrived_at = ?,
-                status = CASE WHEN status IN ('draft', 'pending', 'paid') THEN 'waiting' ELSE status END
-            WHERE id = ?
-        ")->execute([$arrivedAt, $orderId]);
-
-        // Audit log
-        $pdo->prepare("
-            INSERT INTO bay_history (order_id, plate_number, action, performed_by, performed_by_name, performed_by_role, details, created_at)
-            VALUES (?, ?, 'arrived', ?, ?, ?, ?, ?)
-        ")->execute([
-            $orderId, $order['plate_number'], $userId, $userName, $userRole,
-            "Customer arrived. Car joined the queue.", $now
-        ]);
 
         // Notify shop floor
         NotificationManager::notify($pdo, [
@@ -1315,10 +1430,6 @@ class BayManager {
             return ['success' => false, 'error' => 'BAY_INACTIVE', 'message' => 'Bay is currently turned off in Settings'];
         }
 
-        if ($bay['status'] === 'busy' || !empty($bay['current_order_id'])) {
-            return ['success' => false, 'error' => 'BAY_ALREADY_TAKEN', 'message' => 'Bay already taken'];
-        }
-
         // 2. Fetch order
         $ordStmt = $pdo->prepare("SELECT * FROM orders WHERE id = ?");
         $ordStmt->execute([$orderId]);
@@ -1328,16 +1439,18 @@ class BayManager {
             return ['success' => false, 'error' => 'ORDER_NOT_FOUND', 'message' => 'Order not found'];
         }
 
-        if (in_array($order['status'], ['finished', 'cancelled'], true)) {
-            return ['success' => false, 'error' => 'INVALID_ORDER_STATUS', 'message' => "Cannot assign: order is {$order['status']}"];
+        $plateLocation = self::findActivePlateLocation($pdo, (string)$order['plate_number'], $orderId);
+        if ($plateLocation) {
+            return [
+                'success' => false,
+                'error' => $plateLocation['type'] === 'bay' ? 'CAR_ALREADY_IN_BAY' : 'CAR_ALREADY_IN_QUEUE',
+                'message' => $plateLocation['message'],
+                'location' => $plateLocation
+            ];
         }
 
-        // Check if this car is already in another bay
-        $otherBayStmt = $pdo->prepare("SELECT id, bay_name FROM bays WHERE current_order_id = ? AND id != ?");
-        $otherBayStmt->execute([$orderId, $bayId]);
-        $otherBay = $otherBayStmt->fetch();
-        if ($otherBay) {
-            return ['success' => false, 'error' => 'CAR_ALREADY_IN_BAY', 'message' => "Car is already assigned to {$otherBay['bay_name']}"];
+        if (in_array($order['status'], ['finished', 'cancelled'], true)) {
+            return ['success' => false, 'error' => 'INVALID_ORDER_STATUS', 'message' => "Cannot assign: order is {$order['status']}"];
         }
 
         // 3. Child Tasks & Step Enforcement
@@ -1492,6 +1605,43 @@ class BayManager {
         }
 
         try {
+            self::lockCarPlacementState($pdo);
+            $forUpdate = ($pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'mysql') ? ' FOR UPDATE' : '';
+
+            $lockedBayStmt = $pdo->prepare('SELECT * FROM bays WHERE id = ?' . $forUpdate);
+            $lockedBayStmt->execute([$bayId]);
+            $lockedBay = $lockedBayStmt->fetch(PDO::FETCH_ASSOC);
+            if (!$lockedBay || (int)$lockedBay['is_active'] !== 1) {
+                $pdo->rollBack();
+                return ['success' => false, 'error' => 'BAY_INACTIVE', 'message' => 'Bay is currently unavailable.'];
+            }
+
+            $lockedOrderStmt = $pdo->prepare('SELECT * FROM orders WHERE id = ?' . $forUpdate);
+            $lockedOrderStmt->execute([$orderId]);
+            $lockedOrder = $lockedOrderStmt->fetch(PDO::FETCH_ASSOC);
+            if (!$lockedOrder || in_array($lockedOrder['status'], ['finished', 'cancelled'], true)) {
+                $pdo->rollBack();
+                return ['success' => false, 'error' => 'INVALID_ORDER_STATUS', 'message' => 'This order is no longer available for bay assignment.'];
+            }
+
+            $existingLocation = self::findActivePlateLocation($pdo, (string)$lockedOrder['plate_number'], $orderId);
+            if ($existingLocation) {
+                $pdo->rollBack();
+                return [
+                    'success' => false,
+                    'error' => $existingLocation['type'] === 'bay' ? 'CAR_ALREADY_IN_BAY' : 'CAR_ALREADY_IN_QUEUE',
+                    'message' => $existingLocation['message'],
+                    'location' => $existingLocation
+                ];
+            }
+
+            if ($lockedBay['status'] === 'busy' || !empty($lockedBay['current_order_id'])) {
+                $pdo->rollBack();
+                return ['success' => false, 'error' => 'BAY_ALREADY_TAKEN', 'message' => 'Bay already taken'];
+            }
+            $bay = $lockedBay;
+            $order = $lockedOrder;
+
             // 4. Atomic Conditional Update on bay
             $upBay = $pdo->prepare("
                 UPDATE bays 

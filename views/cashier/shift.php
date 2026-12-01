@@ -50,7 +50,7 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST' && !isset($csrfError)) {
 
             $res = CashierControl::startShift($currentUserId, $currentFullName, $openingUsd, $openingKhr, null, null, $notes);
             $message = "Shift started successfully with starting cash $" . number_format($openingUsd, 2) . ".";
-            $messageAction = ['href' => 'slip.php?type=open&id=' . (int)$res['shift_id'], 'label' => 'Print Open Float Slip'];
+            $messageAction = ['href' => 'views/cashier/slip.php?type=open&id=' . (int)$res['shift_id'], 'label' => 'Print Open Float Slip'];
             $messageType = 'success';
         }
 
@@ -65,7 +65,7 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST' && !isset($csrfError)) {
             $notes = trim($_POST['notes'] ?? '');
 
             $res = CashierControl::endShift($shiftId, $countedUsd, $countedKhr, $outgoingPin, $incomingUsername, $incomingPin, $notes);
-            $messageAction = ['href' => 'slip.php?type=end&id=' . $shiftId, 'label' => 'Print Slip'];
+            $messageAction = ['href' => 'views/cashier/slip.php?type=end&id=' . $shiftId, 'label' => 'Print Slip'];
 
             if (!empty($res['has_shortage'])) {
                 if ($isManagerOrOwner) {
@@ -90,7 +90,7 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST' && !isset($csrfError)) {
             $notes = trim($_POST['notes'] ?? '');
 
             $res = CashierControl::endShiftSolo($shiftId, $countedUsd, $countedKhr, $cashierPin, $notes);
-            $messageAction = ['href' => 'slip.php?type=end&id=' . $shiftId, 'label' => 'Print Slip'];
+            $messageAction = ['href' => 'views/cashier/slip.php?type=end&id=' . $shiftId, 'label' => 'Print Slip'];
 
             if (!empty($res['has_shortage'])) {
                 $message = "Solo shift ended. Warning: Cash shortage of $" . number_format($res['shortage_owed_usd'], 2) . " recorded.";
@@ -111,7 +111,7 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST' && !isset($csrfError)) {
             $reason = trim($_POST['review_reason'] ?? '');
 
             $res = CashierControl::managerCloseReviewShift($shiftId, $countedUsd, $countedKhr, $mgrUsername, $mgrPin, $reason);
-            $messageAction = ['href' => 'slip.php?type=end&id=' . $shiftId, 'label' => 'Print Slip'];
+            $messageAction = ['href' => 'views/cashier/slip.php?type=end&id=' . $shiftId, 'label' => 'Print Slip'];
             $message = "Overnight shift #{$shiftId} reviewed and closed by manager. Written reason recorded.";
             $messageType = 'success';
         }
@@ -152,7 +152,7 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST' && !isset($csrfError)) {
 
             $res = CashierControl::closeDayZReport($mgrUsername, $mgrPin, $countedUsd, $countedKhr, $notes);
             $closeRef = $res['close_id'] ?? $res['z_report_number'];
-            $messageAction = ['href' => 'slip.php?type=close_day&id=' . $closeRef, 'label' => 'Print Z-Report Slip'];
+            $messageAction = ['href' => 'views/cashier/slip.php?type=close_day&id=' . $closeRef, 'label' => 'Print Z-Report Slip'];
             $message = "Day closed successfully! Final Z-Report: {$res['z_report_number']}. Total Sales: $" . number_format($res['total_sales_usd'], 2) . ".";
             $messageType = 'success';
         }
@@ -190,6 +190,63 @@ $oldShiftNeedingReview = CashierControl::getOldShiftNeedingReview($currentUserId
 // Check day lock status
 $dayLock = CashierControl::isDayLocked();
 
+// Daily close date range is shared by the summary cards, table, and CSV export.
+$closeRangeOptions = [
+    'today' => 'Today', 'yesterday' => 'Yesterday', 'last_7_days' => 'Last 7 Days',
+    'last_30_days' => 'Last 30 Days', 'this_week' => 'This Week', 'last_week' => 'Last Week',
+    'this_month' => 'This Month', 'last_month' => 'Last Month', 'this_quarter' => 'This Quarter',
+    'last_quarter' => 'Last Quarter', 'this_year' => 'This Year', 'last_year' => 'Last Year',
+    'all_time' => 'All Time', 'custom' => 'Custom Date Range',
+];
+$requestedCloseRange = trim((string)($_GET['date_range'] ?? 'this_month'));
+if (!array_key_exists($requestedCloseRange, $closeRangeOptions)) $requestedCloseRange = 'this_month';
+$closeToday = new DateTimeImmutable('today');
+$closeRangeStartDate = null;
+$closeRangeEndDate = null;
+$closeRangeLabel = $closeRangeOptions[$requestedCloseRange];
+$closeRangeBounds = static function (DateTimeImmutable $start, DateTimeImmutable $endExclusive) use (&$closeRangeStartDate, &$closeRangeEndDate): void {
+    $closeRangeStartDate = $start;
+    $closeRangeEndDate = $endExclusive;
+};
+$thisWeekStart = $closeToday->modify('monday this week');
+$thisMonthStart = $closeToday->modify('first day of this month');
+$quarterMonth = (int)(floor(((int)$closeToday->format('n') - 1) / 3) * 3 + 1);
+$thisQuarterStart = $closeToday->setDate((int)$closeToday->format('Y'), $quarterMonth, 1);
+switch ($requestedCloseRange) {
+    case 'today': $closeRangeBounds($closeToday, $closeToday->modify('+1 day')); break;
+    case 'yesterday': $closeRangeBounds($closeToday->modify('-1 day'), $closeToday); break;
+    case 'last_7_days': $closeRangeBounds($closeToday->modify('-6 days'), $closeToday->modify('+1 day')); break;
+    case 'last_30_days': $closeRangeBounds($closeToday->modify('-29 days'), $closeToday->modify('+1 day')); break;
+    case 'this_week': $closeRangeBounds($thisWeekStart, $thisWeekStart->modify('+7 days')); break;
+    case 'last_week': $closeRangeBounds($thisWeekStart->modify('-7 days'), $thisWeekStart); break;
+    case 'this_month': $closeRangeBounds($thisMonthStart, $thisMonthStart->modify('+1 month')); break;
+    case 'last_month': $closeRangeBounds($thisMonthStart->modify('-1 month'), $thisMonthStart); break;
+    case 'this_quarter': $closeRangeBounds($thisQuarterStart, $thisQuarterStart->modify('+3 months')); break;
+    case 'last_quarter': $closeRangeBounds($thisQuarterStart->modify('-3 months'), $thisQuarterStart); break;
+    case 'this_year': $closeRangeBounds($closeToday->setDate((int)$closeToday->format('Y'), 1, 1), $closeToday->setDate((int)$closeToday->format('Y') + 1, 1, 1)); break;
+    case 'last_year': $closeRangeBounds($closeToday->setDate((int)$closeToday->format('Y') - 1, 1, 1), $closeToday->setDate((int)$closeToday->format('Y'), 1, 1)); break;
+    case 'custom':
+        $requestedFrom = trim((string)($_GET['date_from'] ?? ''));
+        $requestedTo = trim((string)($_GET['date_to'] ?? ''));
+        $customFrom = DateTimeImmutable::createFromFormat('!Y-m-d', $requestedFrom);
+        $customTo = DateTimeImmutable::createFromFormat('!Y-m-d', $requestedTo);
+        if ($customFrom && $customTo && $customFrom->format('Y-m-d') === $requestedFrom && $customTo->format('Y-m-d') === $requestedTo && $customFrom <= $customTo) {
+            $closeRangeBounds($customFrom, $customTo->modify('+1 day'));
+            $closeRangeLabel = $customFrom->format('M j, Y') . ' – ' . $customTo->format('M j, Y');
+        } else {
+            $requestedFrom = $requestedTo = $closeToday->format('Y-m-d');
+            $closeRangeBounds($closeToday, $closeToday->modify('+1 day'));
+            $closeRangeLabel = 'Custom Date Range';
+        }
+        break;
+    case 'all_time': break;
+}
+$requestedDateFrom = isset($requestedFrom) ? $requestedFrom : (string)($_GET['date_from'] ?? '');
+$requestedDateTo = isset($requestedTo) ? $requestedTo : (string)($_GET['date_to'] ?? '');
+$closeRangeStart = $closeRangeStartDate?->format('Y-m-d');
+$closeRangeEnd = $closeRangeEndDate?->format('Y-m-d');
+$closeRangeEndExclusive = $closeRangeEnd;
+
 // Fetch shift history:
 // Cashiers only see their own shifts (WITHOUT expected cash or shortage if blind cashiering)
 // Managers and Owners see all shifts and all shortages
@@ -210,8 +267,13 @@ if ($isManagerOrOwner) {
     $auditsStmt = $pdo->query("SELECT * FROM spot_audits ORDER BY id DESC LIMIT 50");
     $allSpotAudits = $auditsStmt->fetchAll(PDO::FETCH_ASSOC);
 
-    // Fetch daily closes (Z-reports)
-    $closesStmt = $pdo->query("SELECT * FROM pos_daily_closes ORDER BY close_date DESC, id DESC LIMIT 30");
+    // Fetch daily closes (Z-reports) for the selected date range.
+    if ($closeRangeStart !== null && $closeRangeEndExclusive !== null) {
+        $closesStmt = $pdo->prepare("SELECT * FROM pos_daily_closes WHERE close_date >= ? AND close_date < ? ORDER BY close_date DESC, id DESC");
+        $closesStmt->execute([$closeRangeStart, $closeRangeEndExclusive]);
+    } else {
+        $closesStmt = $pdo->query("SELECT * FROM pos_daily_closes ORDER BY close_date DESC, id DESC");
+    }
     $dailyCloses = $closesStmt->fetchAll(PDO::FETCH_ASSOC);
 
     // Active cashiers list for spot audit
@@ -230,6 +292,74 @@ if ($isManagerOrOwner) {
     $cashiersList = [];
 }
 
+$dailyCloseStats = [
+    'days' => 0,
+    'sales' => 0.0,
+    'cash_sales' => 0.0,
+    'other_sales' => 0.0,
+    'expected' => 0.0,
+    'counted' => 0.0,
+    'variance' => 0.0,
+    'balanced' => 0,
+    'needs_review' => 0,
+];
+$reconciledDates = [];
+foreach ($dailyCloses as $closeRow) {
+    $closeDate = (string)($closeRow['close_date'] ?? '');
+    if ($closeDate !== '') $reconciledDates[$closeDate] = true;
+    $dailyCloseStats['sales'] += (float)($closeRow['total_sales_usd'] ?? 0);
+    $dailyCloseStats['cash_sales'] += (float)($closeRow['cash_sales_usd'] ?? 0);
+    $dailyCloseStats['other_sales'] += (float)($closeRow['aba_sales_usd'] ?? 0) + (float)($closeRow['khqr_sales_usd'] ?? 0);
+    $dailyCloseStats['expected'] += (float)($closeRow['expected_cash_usd'] ?? 0);
+    $dailyCloseStats['counted'] += (float)($closeRow['counted_cash_usd'] ?? 0);
+    $difference = (float)($closeRow['total_difference_usd'] ?? $closeRow['difference_usd'] ?? 0);
+    if ($difference === 0.0 && (float)($closeRow['shortage_owed_usd'] ?? 0) > 0) {
+        $difference = -1 * (float)$closeRow['shortage_owed_usd'];
+    }
+    $dailyCloseStats['variance'] += $difference;
+    $needsReview = !empty($closeRow['needs_review'])
+        || abs($difference) >= 0.01
+        || (float)($closeRow['shortage_owed_usd'] ?? 0) > 0
+        || (isset($closeRow['notes']) && stripos((string)$closeRow['notes'], 'Needs Manager Review') !== false);
+    if ($needsReview) {
+        $dailyCloseStats['needs_review']++;
+    } else {
+        $dailyCloseStats['balanced']++;
+    }
+}
+$dailyCloseStats['days'] = count($reconciledDates);
+
+if ($shiftView === 'daily_closes' && $canViewDailyCloses && ($_GET['export'] ?? '') === 'csv') {
+    $filename = 'daily_close_reports_' . preg_replace('/[^a-z0-9_-]/i', '_', $requestedCloseRange) . '.csv';
+    header('Content-Type: text/csv; charset=utf-8');
+    header('Content-Disposition: attachment; filename="' . $filename . '"');
+    $output = fopen('php://output', 'wb');
+    if ($output !== false) {
+        fwrite($output, "\xEF\xBB\xBF");
+        fputcsv($output, ['Close Date', 'Z-Report Number', 'Closed By', 'Closed At', 'Total Sales USD', 'Cash Sales USD', 'Expected Cash USD', 'Counted Cash USD', 'Variance USD', 'Status', 'Notes']);
+        foreach ($dailyCloses as $closeRow) {
+            $difference = (float)($closeRow['total_difference_usd'] ?? $closeRow['difference_usd'] ?? 0);
+            if ($difference === 0.0 && (float)($closeRow['shortage_owed_usd'] ?? 0) > 0) $difference = -1 * (float)$closeRow['shortage_owed_usd'];
+            fputcsv($output, [
+                $closeRow['close_date'] ?? '', $closeRow['z_report_number'] ?? '',
+                $closeRow['closed_by_name'] ?? $closeRow['manager_name'] ?? '', $closeRow['closed_at'] ?? '',
+                $closeRow['total_sales_usd'] ?? 0, $closeRow['cash_sales_usd'] ?? 0,
+                $closeRow['expected_cash_usd'] ?? 0, $closeRow['counted_cash_usd'] ?? 0,
+                number_format($difference, 2, '.', ''), $closeRow['status'] ?? '', $closeRow['notes'] ?? '',
+            ]);
+        }
+        fclose($output);
+    }
+    exit;
+}
+
+$todayCloseRecord = null;
+if ($shiftView === 'daily_closes' && !empty($dayLock['locked']) && ($dayLock['reason'] ?? '') === 'day_closed') {
+    $todayCloseStmt = $pdo->prepare("SELECT closed_by_name, manager_name, closed_at, z_report_number FROM pos_daily_closes WHERE close_date = ? AND status = 'closed' ORDER BY id DESC LIMIT 1");
+    $todayCloseStmt->execute([date('Y-m-d')]);
+    $todayCloseRecord = $todayCloseStmt->fetch(PDO::FETCH_ASSOC) ?: null;
+}
+
 include dirname(__DIR__) . '/layouts/header.php';
 ?>
 
@@ -239,7 +369,16 @@ include dirname(__DIR__) . '/layouts/header.php';
         <p style="margin: 0; color: var(--text-muted);"><?= htmlspecialchars($shiftViewDescriptions[$shiftView]) ?></p>
     </div>
     <div style="display: flex; align-items: flex-end; gap: 10px; flex-wrap: wrap;">
-        <?php if ($shiftView === 'desk'): ?>
+        <?php if ($shiftView === 'daily_closes'): ?>
+            <a href="?view=shift&amp;section=daily_closes&amp;date_range=<?= urlencode($requestedCloseRange) ?>&amp;date_from=<?= urlencode($requestedDateFrom) ?>&amp;date_to=<?= urlencode($requestedDateTo) ?>&amp;export=csv" class="btn btn-secondary">
+                <i class="fa-solid fa-download mr-1"></i> Export CSV
+            </a>
+            <?php if (!empty($dayLock['locked']) && ($dayLock['reason'] ?? '') === 'day_closed'): ?>
+                <span class="btn btn-secondary" aria-disabled="true" style="opacity: .7; cursor: default;"><i class="fa-solid fa-lock mr-1"></i> Day Closed</span>
+            <?php elseif ($canCloseDay): ?>
+                <button type="button" class="btn btn-primary" onclick="openModal('closeDayModal')"><i class="fa-solid fa-file-invoice-dollar mr-1"></i> Close Day</button>
+            <?php endif; ?>
+        <?php elseif ($shiftView === 'desk'): ?>
             <a href="<?= get_pos_url() ?>" class="btn btn-secondary"><i class="fa-solid fa-cash-register mr-1"></i> POS Register</a>
             <button type="button" class="btn btn-secondary" onclick="openModal('drawerNoSaleModal')"><i class="fa-solid fa-unlock-keyhole mr-1" style="color: #ea580c;"></i> Open Drawer</button>
             <?php if ($canCloseDay): ?>
@@ -248,8 +387,6 @@ include dirname(__DIR__) . '/layouts/header.php';
             <?php if ($isManagerOrOwner): ?>
                 <button type="button" class="btn btn-secondary" onclick="openModal('spotAuditModal')"><i class="fa-solid fa-magnifying-glass-chart mr-1"></i> Spot Audit</button>
             <?php endif; ?>
-        <?php elseif ($shiftView === 'daily_closes' && $canViewDailyCloses && $canCloseDay): ?>
-            <button type="button" class="btn btn-primary" onclick="openModal('closeDayModal')"><i class="fa-solid fa-file-invoice-dollar mr-1"></i> Close Day</button>
         <?php endif; ?>
     </div>
 </div>
@@ -267,7 +404,7 @@ include dirname(__DIR__) . '/layouts/header.php';
 <?php endif; ?>
 
 <!-- Day Lock Warning Banner -->
-<?php if (!empty($dayLock['locked'])): ?>
+<?php if (!empty($dayLock['locked']) && $shiftView !== 'daily_closes'): ?>
     <div style="background: #fef2f2; border: 2px solid #ef4444; border-radius: var(--radius-md); padding: 16px 20px; margin-bottom: 24px; display: flex; align-items: flex-start; gap: 14px;">
         <i class="fa-solid fa-lock" style="color: #dc2626; font-size: 24px; margin-top: 2px;"></i>
         <div style="flex: 1;">
@@ -285,7 +422,7 @@ include dirname(__DIR__) . '/layouts/header.php';
 <?php endif; ?>
 
 <!-- Old Shift Needing Manager Review Banner -->
-<?php if ($oldShiftNeedingReview): ?>
+<?php if ($oldShiftNeedingReview && $shiftView !== 'daily_closes'): ?>
     <div style="background: #fff7ed; border: 2px solid #ea580c; border-radius: var(--radius-md); padding: 16px 20px; margin-bottom: 24px; display: flex; align-items: flex-start; gap: 14px;">
         <i class="fa-solid fa-triangle-exclamation" style="color: #ea580c; font-size: 24px; margin-top: 2px;"></i>
         <div style="flex: 1;">
@@ -387,7 +524,7 @@ include dirname(__DIR__) . '/layouts/header.php';
                     <strong style="color: var(--primary);"><?= formatUSD((float)$activeShift['opening_cash_usd']) ?> / <?= number_format((int)($activeShift['opening_cash_khr'] ?? 0)) ?> ៛</strong>
                 </div>
                 <div style="margin-bottom: 12px; text-align: right;">
-                    <a href="slip.php?type=open&id=<?= (int)$activeShift['id'] ?>" target="_blank" class="btn btn-secondary btn-sm" style="font-weight: 600;">
+                    <a href="views/cashier/slip.php?type=open&id=<?= (int)$activeShift['id'] ?>" target="_blank" class="btn btn-secondary btn-sm" style="font-weight: 600;">
                         <i class="fa-solid fa-print mr-1"></i> Print / Reprint Open Slip
                     </a>
                 </div>
@@ -695,11 +832,11 @@ include dirname(__DIR__) . '/layouts/header.php';
                             </td>
                             <td>
                                 <?php if ($s['status'] === 'closed'): ?>
-                                    <a href="slip.php?type=end&id=<?= (int)$s['id'] ?>" target="_blank" class="btn btn-secondary btn-xs" style="font-weight: 600;">
+                                    <a href="views/cashier/slip.php?type=end&id=<?= (int)$s['id'] ?>" target="_blank" class="btn btn-secondary btn-xs" style="font-weight: 600;">
                                         <i class="fa-solid fa-print mr-1"></i> End Slip
                                     </a>
                                 <?php else: ?>
-                                    <a href="slip.php?type=open&id=<?= (int)$s['id'] ?>" target="_blank" class="btn btn-secondary btn-xs" style="font-weight: 600;">
+                                    <a href="views/cashier/slip.php?type=open&id=<?= (int)$s['id'] ?>" target="_blank" class="btn btn-secondary btn-xs" style="font-weight: 600;">
                                         <i class="fa-solid fa-print mr-1"></i> Open Slip
                                     </a>
                                 <?php endif; ?>
@@ -714,85 +851,127 @@ include dirname(__DIR__) . '/layouts/header.php';
 <?php endif; // shift history view ?>
 
 <?php if ($shiftView === 'daily_closes' && $canViewDailyCloses): ?>
-    <!-- Daily Closes / Z-Report History Table -->
-    <div class="card">
-        <div class="card-header">
-            <h2 class="card-title">
-                <i class="fa-solid fa-file-invoice-dollar mr-1" style="color: #16a34a;"></i> Daily Closes &amp; Z-Reports
-            </h2>
+    <style>
+        .daily-close-page{display:grid;gap:18px}
+        .daily-close-lock-banner{display:flex;align-items:center;gap:14px;padding:15px 16px;border:1px solid #fecaca;border-radius:var(--radius-md);background:#fef2f2;color:#b91c1c}
+        .daily-close-lock-icon{width:36px;height:36px;display:grid;place-items:center;flex:0 0 auto;border-radius:9px;background:#fee2e2;color:#dc2626}
+        .daily-close-summary{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px}
+        .daily-close-stat{min-width:0;padding:16px;border:1px solid var(--border);border-radius:var(--radius-md);background:var(--bg-surface);box-shadow:0 1px 2px rgba(15,23,42,.04)}
+        .daily-close-stat-label{display:flex;justify-content:space-between;gap:8px;color:var(--text-muted);font-size:12px}
+        .daily-close-stat-value{margin-top:9px;color:var(--text-main);font-size:25px;line-height:1.15;font-weight:800}
+        .daily-close-stat-note{margin-top:6px;color:var(--text-muted);font-size:11px}
+        .daily-close-stat.is-danger{border-color:#fecaca}.daily-close-stat.is-danger .daily-close-stat-value,.daily-close-stat.is-danger .daily-close-stat-label{color:#dc2626}
+        .daily-close-table-card{overflow:hidden;border:1px solid var(--border);border-radius:var(--radius-md);background:var(--bg-surface);box-shadow:0 1px 2px rgba(15,23,42,.04)}
+        .daily-close-table-toolbar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:14px 16px;border-bottom:1px solid var(--border)}
+        .daily-close-filters{display:flex;align-items:center;gap:8px;flex-wrap:nowrap}.daily-close-filter{min-height:38px;width:auto;min-width:150px}.daily-close-search{width:min(270px,100%)}
+        .daily-close-date-form{display:flex;align-items:center;gap:6px;flex:0 0 auto;width:auto;margin:0}.daily-close-date-form .daily-close-filter{width:164px;min-width:164px}.daily-close-custom-date{width:142px;min-width:142px}
+        .daily-close-table{min-width:900px;margin:0}.daily-close-table td{vertical-align:middle}.daily-close-subtext{display:block;margin-top:3px;color:var(--text-muted);font-size:11px}
+        .daily-close-money{font-weight:700;white-space:nowrap}.daily-close-variance{display:inline-flex;padding:5px 8px;border-radius:6px;font-size:11px;font-weight:700;white-space:nowrap}
+        .daily-close-variance.is-balanced{color:#047857;background:#ecfdf5;border:1px solid #a7f3d0}.daily-close-variance.is-review{color:#b91c1c;background:#fef2f2;border:1px solid #fecaca}
+        .daily-close-actions{display:flex;justify-content:flex-end;gap:5px;white-space:nowrap}.daily-close-actions .btn{min-width:32px}
+        @media(max-width:1050px){.daily-close-summary{grid-template-columns:repeat(2,minmax(0,1fr))}}
+        @media(max-width:620px){.daily-close-summary{grid-template-columns:1fr}.daily-close-lock-banner{align-items:flex-start;flex-wrap:wrap}.daily-close-lock-banner .btn{margin-left:50px}.daily-close-table-toolbar{align-items:stretch}.daily-close-filters{width:100%;flex-wrap:wrap}.daily-close-filter,.daily-close-search,.daily-close-date-form,.daily-close-date-form .daily-close-filter,.daily-close-custom-date{width:100%;min-width:0}}
+    </style>
+    <div class="daily-close-page">
+        <?php if (!empty($dayLock['locked'])): ?>
+            <div class="daily-close-lock-banner">
+                <div class="daily-close-lock-icon"><i class="fa-solid fa-lock"></i></div>
+                <div style="flex:1;min-width:220px;">
+                    <strong style="display:block;font-size:13px;text-transform:uppercase;">Sales locked for today</strong>
+                    <span style="font-size:12px;">
+                        <?php if ($todayCloseRecord): ?>
+                            <?= htmlspecialchars((string)($todayCloseRecord['close_date'] ?? date('Y-m-d'))) ?> · Closed by <?= htmlspecialchars((string)($todayCloseRecord['closed_by_name'] ?? $todayCloseRecord['manager_name'] ?? 'Manager')) ?><?php if (!empty($todayCloseRecord['closed_at'])): ?> at <?= htmlspecialchars(date('H:i:s', strtotime((string)$todayCloseRecord['closed_at']))) ?><?php endif; ?>. New POS orders resume tomorrow.
+                        <?php else: ?><?= htmlspecialchars((string)($dayLock['message'] ?? 'Sales are locked for today.')) ?><?php endif; ?>
+                    </span>
+                    <?php if ($todayCloseRecord && !empty($todayCloseRecord['z_report_number'])): ?><span class="daily-close-subtext" style="color:#b91c1c;">Z-Report <?= htmlspecialchars((string)$todayCloseRecord['z_report_number']) ?></span><?php endif; ?>
+                </div>
+                <?php if ($isManagerOrOwner && ($dayLock['reason'] ?? '') === 'day_closed'): ?>
+                    <button type="button" class="btn btn-secondary" style="border-color:#fecaca;color:#b91c1c;background:#fff;" onclick="openModal('reopenDayModal')"><i class="fa-solid fa-lock-open mr-1"></i> Reopen Day (Manager PIN)</button>
+                <?php endif; ?>
+            </div>
+        <?php endif; ?>
+        <div class="daily-close-summary">
+            <div class="daily-close-stat"><div class="daily-close-stat-label"><span>Closed Reports (<?= htmlspecialchars($closeRangeLabel) ?>)</span><i class="fa-regular fa-calendar-check"></i></div><div class="daily-close-stat-value"><?= number_format((int)$dailyCloseStats['days']) ?></div><div class="daily-close-stat-note"><?= (int)$dailyCloseStats['balanced'] ?> balanced · <?= (int)$dailyCloseStats['needs_review'] ?> need review</div></div>
+            <div class="daily-close-stat"><div class="daily-close-stat-label"><span>Total Gross Sales</span><i class="fa-solid fa-dollar-sign"></i></div><div class="daily-close-stat-value"><?= formatUSD((float)$dailyCloseStats['sales']) ?></div><div class="daily-close-stat-note">Cash <?= formatUSD((float)$dailyCloseStats['cash_sales']) ?> · ABA/KHQR <?= formatUSD((float)$dailyCloseStats['other_sales']) ?></div></div>
+            <div class="daily-close-stat"><div class="daily-close-stat-label"><span>Expected vs. Counted Cash</span><i class="fa-solid fa-money-bill-wave"></i></div><div class="daily-close-stat-value"><?= formatUSD((float)$dailyCloseStats['counted']) ?></div><div class="daily-close-stat-note">Counted of <?= formatUSD((float)$dailyCloseStats['expected']) ?> expected</div></div>
+            <div class="daily-close-stat <?= ((float)$dailyCloseStats['variance'] < -0.009 || (int)$dailyCloseStats['needs_review'] > 0) ? 'is-danger' : '' ?>"><div class="daily-close-stat-label"><span>Net Cash Variance</span><i class="fa-solid fa-triangle-exclamation"></i></div><div class="daily-close-stat-value"><?= ((float)$dailyCloseStats['variance'] > 0 ? '+' : '') . formatUSD((float)$dailyCloseStats['variance']) ?></div><div class="daily-close-stat-note"><?= (int)$dailyCloseStats['needs_review'] ?> close(s) need review</div></div>
         </div>
-
-        <div class="table-responsive">
-        <table class="table js-paginated-table">
-                <thead>
-                    <tr>
-                        <th>Close Date</th>
-                        <th>Z-Report #</th>
-                        <th>Closed By</th>
-                        <th>Closed At</th>
-                        <th>Total Sales</th>
-                        <th>Cash Sales</th>
-                        <th>Expected Cash</th>
-                        <th>Counted Cash</th>
-                        <th>Short / Over</th>
-                        <th>Status</th>
-                        <th>Actions</th>
-                    </tr>
-                </thead>
+        <div class="daily-close-table-card">
+            <div class="daily-close-table-toolbar">
+                <h2 class="card-title" style="margin:0;display:flex;align-items:center;gap:8px;"><i class="fa-regular fa-file-lines" style="color:#059669;"></i> Daily Closes &amp; Z-Reports</h2>
+                <div class="daily-close-filters">
+                    <input type="search" id="dailyCloseSearch" class="form-input daily-close-filter daily-close-search" placeholder="Search Z-Report or staff..." aria-label="Search daily close reports">
+                    <select id="dailyCloseVariance" class="form-input daily-close-filter" aria-label="Filter by variance"><option value="all">All variances</option><option value="review">Needs review</option><option value="balanced">Balanced</option></select>
+                    <form method="GET" action="" class="daily-close-date-form" id="dailyCloseDateForm"><input type="hidden" name="view" value="shift"><input type="hidden" name="section" value="daily_closes">
+                        <select name="date_range" id="dailyCloseDateRange" class="form-input daily-close-filter" aria-label="Select report date range" onchange="toggleDailyCloseCustomRange(this)">
+                            <?php foreach ($closeRangeOptions as $rangeValue => $rangeLabel): ?><option value="<?= htmlspecialchars($rangeValue) ?>" <?= $requestedCloseRange === $rangeValue ? 'selected' : '' ?>><?= htmlspecialchars($rangeLabel) ?></option><?php endforeach; ?>
+                        </select>
+                        <input type="date" name="date_from" class="form-input daily-close-filter daily-close-custom-date" value="<?= htmlspecialchars($requestedDateFrom) ?>" aria-label="Start date" <?= $requestedCloseRange === 'custom' ? '' : 'hidden' ?>>
+                        <input type="date" name="date_to" class="form-input daily-close-filter daily-close-custom-date" value="<?= htmlspecialchars($requestedDateTo) ?>" aria-label="End date" <?= $requestedCloseRange === 'custom' ? '' : 'hidden' ?>>
+                    </form>
+                </div>
+            </div>
+            <div class="table-responsive"><table class="table js-paginated-table daily-close-table" id="dailyCloseTable">
+                <thead><tr><th>Close Date &amp; Z-Report #</th><th>Closed By</th><th class="table-num">Total Sales</th><th class="table-num">Counted / Expected</th><th>Short / Over</th><th>Status</th><th style="text-align:right;">Actions</th></tr></thead>
                 <tbody>
-                    <?php if (empty($dailyCloses)): ?>
-                        <tr>
-                            <td colspan="11" style="text-align: center; color: var(--text-muted); padding: 24px;">No daily close records found.</td>
+                    <?php if (empty($dailyCloses)): ?><tr><td colspan="7" style="text-align:center;color:var(--text-muted);padding:28px;">No daily close reports for <?= htmlspecialchars($closeRangeLabel) ?>.</td></tr>
+                    <?php else: foreach ($dailyCloses as $dc):
+                        $closeDifference = (float)($dc['total_difference_usd'] ?? $dc['difference_usd'] ?? 0);
+                        if ($closeDifference === 0.0 && (float)($dc['shortage_owed_usd'] ?? 0) > 0) $closeDifference = -1 * (float)$dc['shortage_owed_usd'];
+                        $closeNeedsReview = !empty($dc['needs_review']) || abs($closeDifference) >= 0.01 || (float)($dc['shortage_owed_usd'] ?? 0) > 0 || (isset($dc['notes']) && stripos((string)$dc['notes'], 'Needs Manager Review') !== false);
+                        $closedByName = (string)($dc['closed_by_name'] ?? $dc['manager_name'] ?? '—');
+                        $zReportNumber = (string)($dc['z_report_number'] ?? '—');
+                    ?>
+                        <tr data-variance="<?= $closeNeedsReview ? 'review' : 'balanced' ?>">
+                            <td><strong><?= htmlspecialchars((string)($dc['close_date'] ?? '—')) ?></strong><span class="daily-close-subtext" style="font-family:var(--font-mono);">Z-Report <?= htmlspecialchars($zReportNumber) ?></span></td>
+                            <td><strong><?= htmlspecialchars($closedByName) ?></strong><span class="daily-close-subtext"><?= htmlspecialchars(ucfirst((string)($dc['role'] ?? 'staff'))) ?> · <?= !empty($dc['closed_at']) ? htmlspecialchars(date('H:i', strtotime((string)$dc['closed_at']))) : '—' ?></span></td>
+                            <td class="table-num"><span class="daily-close-money"><?= formatUSD((float)($dc['total_sales_usd'] ?? 0)) ?></span><span class="daily-close-subtext">Cash <?= formatUSD((float)($dc['cash_sales_usd'] ?? 0)) ?> · Non-cash <?= formatUSD((float)($dc['aba_sales_usd'] ?? 0) + (float)($dc['khqr_sales_usd'] ?? 0)) ?></span></td>
+                            <td class="table-num"><span class="daily-close-money"><?= formatUSD((float)($dc['counted_cash_usd'] ?? 0)) ?></span><span class="daily-close-subtext">Expected <?= formatUSD((float)($dc['expected_cash_usd'] ?? 0)) ?></span></td>
+                            <td><span class="daily-close-variance <?= $closeNeedsReview ? 'is-review' : 'is-balanced' ?>"><?= ($closeDifference > 0 ? '+' : '') . formatUSD($closeDifference) ?> · <?= $closeNeedsReview ? 'Needs review' : 'Balanced' ?></span></td>
+                            <td><?php if (($dc['status'] ?? '') === 'closed'): ?><span class="badge badge-danger"><i class="fa-solid fa-lock mr-1"></i> Closed</span><?php else: ?><span class="badge badge-success"><i class="fa-solid fa-lock-open mr-1"></i> Open</span><?php endif; ?></td>
+                            <td><div class="daily-close-actions">
+                                <a href="views/cashier/slip.php?type=close_day&amp;id=<?= (int)$dc['id'] ?>" target="_blank" rel="noopener" class="btn btn-secondary btn-sm" title="View Z-Report" aria-label="View Z-Report"><i class="fa-solid fa-eye"></i></a>
+                                <a href="views/cashier/slip.php?type=close_day&amp;id=<?= (int)$dc['id'] ?>&amp;autoprint=1" target="_blank" rel="noopener" class="btn btn-primary btn-sm" title="Print Z-Report" aria-label="Print Z-Report"><i class="fa-solid fa-print"></i></a>
+                            </div></td>
                         </tr>
-                    <?php else: ?>
-                        <?php foreach ($dailyCloses as $dc): ?>
-                            <tr>
-                                <td><strong><?= htmlspecialchars($dc['close_date']) ?></strong></td>
-                                <td style="font-family: var(--font-mono); font-weight: 700;"><?= htmlspecialchars((string)($dc['z_report_number'] ?? '-')) ?></td>
-                                <td><?= htmlspecialchars((string)($dc['closed_by_name'] ?? $dc['manager_name'] ?? '-')) ?> (<?= htmlspecialchars(ucfirst($dc['role'] ?? 'Cashier')) ?>)</td>
-                                <td class="text-xs"><?= htmlspecialchars((string)($dc['closed_at'] ?? '-')) ?></td>
-                                <td><strong><?= formatUSD((float)($dc['total_sales_usd'] ?? 0)) ?></strong></td>
-                                <td><?= formatUSD((float)($dc['cash_sales_usd'] ?? 0)) ?></td>
-                                <td><?= formatUSD((float)($dc['expected_cash_usd'] ?? 0)) ?></td>
-                                <td><?= formatUSD((float)($dc['counted_cash_usd'] ?? 0)) ?></td>
-                                <td>
-                                    <?php 
-                                        $dso = (float)($dc['shortage_owed_usd'] ?? 0);
-                                        $diffTot = (float)($dc['total_difference_usd'] ?? 0);
-                                        $isDiscrepancy = ($dso > 0 || $diffTot != 0 || (isset($dc['notes']) && strpos($dc['notes'], 'Needs Manager Review') !== false));
-                                    ?>
-                                    <?php if ($isDiscrepancy): ?>
-                                        <span class="badge badge-danger" style="background: #fef2f2; color: #dc2626; border: 1px solid #f87171;" title="Needs Manager Review">
-                                            <?= ($diffTot > 0 ? '+' : '-') ?>$<?= number_format(abs($diffTot ?: $dso), 2) ?> (Needs Review)
-                                        </span>
-                                    <?php else: ?>
-                                        <span class="badge badge-success" style="background: #f0fdf4; color: #16a34a; border: 1px solid #bbf7d0;">Balanced</span>
-                                    <?php endif; ?>
-                                </td>
-                                <td>
-                                    <?php if ($dc['status'] === 'closed'): ?>
-                                        <span class="badge badge-danger"><i class="fa-solid fa-lock mr-1"></i> Closed</span>
-                                    <?php else: ?>
-                                        <span class="badge badge-success"><i class="fa-solid fa-lock-open mr-1"></i> Open</span>
-                                    <?php endif; ?>
-                                </td>
-                                <td>
-                                    <a href="slip.php?type=close_day&id=<?= (int)$dc['id'] ?>" target="_blank" class="btn btn-primary btn-sm" style="font-weight: 600;">
-                                        <i class="fa-solid fa-print mr-1"></i> Print Z-Report
-                                    </a>
-                                    <?php if ($isManagerOrOwner && $dc['status'] === 'closed'): ?>
-                                        <button type="button" class="btn btn-secondary btn-sm" onclick="openReopenModal('<?= htmlspecialchars($dc['close_date']) ?>')">
-                                            <i class="fa-solid fa-lock-open mr-1"></i> Reopen
-                                        </button>
-                                    <?php endif; ?>
-                                </td>
-                            </tr>
-                        <?php endforeach; ?>
-                    <?php endif; ?>
+                    <?php endforeach; endif; ?>
                 </tbody>
-            </table>
+            </table></div>
         </div>
     </div>
+    <script>
+        function toggleDailyCloseCustomRange(select) {
+            const form = document.getElementById('dailyCloseDateForm');
+            const custom = select.value === 'custom';
+            form?.querySelectorAll('.daily-close-custom-date').forEach((control) => { control.hidden = !custom; });
+            if (!custom && form) form.submit();
+        }
+        (() => {
+            const form = document.getElementById('dailyCloseDateForm');
+            const start = form?.querySelector('input[name="date_from"]');
+            const end = form?.querySelector('input[name="date_to"]');
+            if (!form || !start || !end) return;
+            end.addEventListener('change', () => {
+                if (start.value && end.value && start.value <= end.value) form.submit();
+            });
+        })();
+        (() => {
+            const table = document.getElementById('dailyCloseTable');
+            const search = document.getElementById('dailyCloseSearch');
+            const variance = document.getElementById('dailyCloseVariance');
+            if (!table || !search || !variance) return;
+            const filterRows = () => {
+                const query = search.value.trim().toLocaleLowerCase();
+                const selectedVariance = variance.value;
+                table.querySelectorAll('tbody tr[data-variance]').forEach((row) => {
+                    row.style.display = row.textContent.toLocaleLowerCase().includes(query) && (selectedVariance === 'all' || row.dataset.variance === selectedVariance) ? '' : 'none';
+                });
+                table._refreshPagination?.();
+            };
+            search.addEventListener('input', filterRows);
+            variance.addEventListener('change', filterRows);
+        })();
+    </script>
 <?php endif; ?>
 
 <!-- Modal: Open Drawer (No Sale) -->
@@ -1096,13 +1275,6 @@ function openReviewModal(shiftId, shiftUid, cashierName, startedAt, openingFloat
     openModal('managerReviewShiftModal');
 }
 
-function openReopenModal(dateStr) {
-    let inp = document.getElementById('reopen_close_date');
-    if (inp) {
-        inp.value = dateStr;
-    }
-    openModal('reopenDayModal');
-}
 </script>
 
 <?php include dirname(__DIR__) . '/layouts/footer.php'; ?>

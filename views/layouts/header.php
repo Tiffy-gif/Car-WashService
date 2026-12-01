@@ -75,6 +75,9 @@ $pageHeaderTitle = isset($pageTitle) && trim((string)$pageTitle) !== '' ? ($page
     <link rel="stylesheet" href="<?= APP_URL ?>/public/css/font-awesome.min.css">
     <!-- Main Style (dynamic cache-buster ensures fresh CSS is always loaded) -->
     <link rel="stylesheet" href="<?= APP_URL ?>/public/css/style.css?v=<?= filemtime(dirname(__DIR__, 2) . '/public/css/style.css') ?>">
+    <?php if (!empty($pageCssHref)): ?>
+    <link rel="stylesheet" href="<?= htmlspecialchars($pageCssHref) ?>?v=<?= (int)($pageCssVersion ?? 1) ?>">
+    <?php endif; ?>
     <style>
     /* Critical Inline Styles for Side Menu Button & Drawer */
     .sidebar-toggle-btn {
