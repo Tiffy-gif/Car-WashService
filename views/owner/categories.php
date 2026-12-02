@@ -10,6 +10,7 @@ require_once dirname(__DIR__, 2) . '/core/Helpers.php';
 Auth::requirePermission('categories.list');
 $pageTitle = __('nav_categories');
 $pdo = Database::getInstance();
+$installServices = $pdo->query("SELECT id, name_en, name_km, category FROM services WHERE is_active = 1 AND (LOWER(COALESCE(category, '')) IN ('repair', 'maintenance', 'technical', 'oil_change') OR LOWER(name_en) LIKE '%oil%change%' OR LOWER(name_en) LIKE '%repair%' OR LOWER(name_en) LIKE '%replacement%' OR LOWER(name_en) LIKE '%tire%' OR LOWER(name_en) LIKE '%tyre%' OR LOWER(name_en) LIKE '%wiper%') ORDER BY name_en ASC, id ASC")->fetchAll(PDO::FETCH_ASSOC);
 
 $message = null;
 $messageType = 'success';
@@ -47,9 +48,20 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST' && !isset($csrfError)) {
         $color     = trim($_POST['color'] ?? '#0284c7');
         $sortOrder = (int)($_POST['sort_order'] ?? 0);
         $isActive  = isset($_POST['is_active']) ? 1 : 0;
+        $installServiceId = !empty($_POST['install_service_id']) ? (int)$_POST['install_service_id'] : null;
 
         if (!in_array($type, $categoryTypes, true)) {
             $type = 'product';
+        }
+        if ($type !== 'product') {
+            $installServiceId = null;
+        } elseif ($installServiceId !== null) {
+            $serviceStmt = $pdo->prepare("SELECT id FROM services WHERE id = ? AND is_active = 1 AND (LOWER(COALESCE(category, '')) IN ('repair', 'maintenance', 'technical', 'oil_change') OR LOWER(name_en) LIKE '%oil%change%' OR LOWER(name_en) LIKE '%repair%' OR LOWER(name_en) LIKE '%replacement%' OR LOWER(name_en) LIKE '%tire%' OR LOWER(name_en) LIKE '%tyre%' OR LOWER(name_en) LIKE '%wiper%') LIMIT 1");
+            $serviceStmt->execute([$installServiceId]);
+            if (!$serviceStmt->fetchColumn()) {
+                $message = 'Choose an active service for this product category.';
+                $messageType = 'danger';
+            }
         }
 
         // Category type and code are stable identifiers once created. Changing
@@ -107,17 +119,17 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST' && !isset($csrfError)) {
                 if ($catId) {
                     $stmt = $pdo->prepare("
                         UPDATE categories SET 
-                            type = ?, code = ?, name_en = ?, name_km = ?, icon = ?, color = ?, sort_order = ?, is_active = ?, updated_at = CURRENT_TIMESTAMP
+                            type = ?, code = ?, name_en = ?, name_km = ?, icon = ?, color = ?, sort_order = ?, is_active = ?, install_service_id = ?, updated_at = CURRENT_TIMESTAMP
                         WHERE id = ?
                     ");
-                    $stmt->execute([$type, $code, $nameEn, $nameKm, $icon, $color, $sortOrder, $isActive, $catId]);
+                    $stmt->execute([$type, $code, $nameEn, $nameKm, $icon, $color, $sortOrder, $isActive, $installServiceId, $catId]);
                     $message = "Category '{$nameEn}' updated successfully!";
                 } else {
                     $stmt = $pdo->prepare("
-                        INSERT INTO categories (type, code, name_en, name_km, icon, color, sort_order, is_active, updated_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                        INSERT INTO categories (type, code, name_en, name_km, icon, color, sort_order, is_active, install_service_id, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
                     ");
-                    $stmt->execute([$type, $code, $nameEn, $nameKm, $icon, $color, $sortOrder, $isActive]);
+                    $stmt->execute([$type, $code, $nameEn, $nameKm, $icon, $color, $sortOrder, $isActive, $installServiceId]);
                     $message = "Category '{$nameEn}' created successfully!";
                 }
             }
@@ -199,6 +211,22 @@ $catListStmt = $pdo->prepare($categorySql);
 $catListStmt->execute([$typeFilter]);
 $categories = $catListStmt->fetchAll(PDO::FETCH_ASSOC);
 
+$categoriesMissingInstallService = [];
+if ($typeFilter === 'product') {
+    $validInstallServiceIds = array_fill_keys(array_map(
+        static fn(array $service): int => (int)$service['id'],
+        $installServices
+    ), true);
+    foreach ($categories as $categoryRow) {
+        $categoryKey = strtolower((string)($categoryRow['code'] ?? '') . ' ' . (string)($categoryRow['name_en'] ?? ''));
+        $normallyNeedsInstallation = preg_match('/engine.?oil|oil.?filter|tire|tyre|wiper|spare.?part|brake.?pad/', $categoryKey) === 1;
+        $linkedServiceId = (int)($categoryRow['install_service_id'] ?? 0);
+        if ($normallyNeedsInstallation && ($linkedServiceId <= 0 || !isset($validInstallServiceIds[$linkedServiceId]))) {
+            $categoriesMissingInstallService[] = $categoryRow;
+        }
+    }
+}
+
 // Count distinct assigned records by either the current ID link or legacy code.
 $assignedCounts = [];
 foreach (['service' => 'services', 'product' => 'products', 'expense' => 'expenses'] as $type => $table) {
@@ -227,6 +255,13 @@ include dirname(__DIR__) . '/layouts/header.php';
     <div style="background: <?= ($messageType === 'danger') ? 'var(--danger-bg)' : 'var(--success-bg)' ?>; color: <?= ($messageType === 'danger') ? 'var(--danger)' : 'var(--success)' ?>; padding: 14px 20px; border-radius: var(--radius-md); margin-bottom: 24px; display: flex; align-items: center; gap: 10px;">
         <i class="fa-solid <?= ($messageType === 'danger') ? 'fa-circle-exclamation' : 'fa-circle-check' ?>"></i>
         <span><?= htmlspecialchars($message) ?></span>
+    </div>
+<?php endif; ?>
+
+<?php if ($categoriesMissingInstallService): ?>
+    <div role="status" style="background: #fff7ed; color: #9a3412; border: 1px solid #fed7aa; padding: 12px 16px; border-radius: var(--radius-md); margin-bottom: 16px; display: flex; align-items: flex-start; gap: 10px;">
+        <i class="fa-solid fa-triangle-exclamation" style="margin-top: 2px;"></i>
+        <div><strong>Technician service link missing</strong><div class="text-sm" style="margin-top: 3px;">These product categories commonly need installation. Edit them and choose a technician service: <?= htmlspecialchars(implode(', ', array_map(static fn(array $row): string => (string)$row['name_en'], $categoriesMissingInstallService)), ENT_QUOTES, 'UTF-8') ?>.</div></div>
     </div>
 <?php endif; ?>
 
@@ -388,6 +423,19 @@ include dirname(__DIR__) . '/layouts/header.php';
                     </div>
                 </div>
 
+                <div class="form-group" id="catInstallServiceGroup" style="display:none;">
+                    <label class="form-label">Technician install service</label>
+                    <select name="install_service_id" id="cat_install_service_id" class="form-input">
+                        <option value="">No linked service</option>
+                        <?php foreach ($installServices as $installService): ?>
+                            <option value="<?= (int)$installService['id'] ?>">
+                                <?= htmlspecialchars($installService['name_en'] . ' · ' . $installService['category']) ?>
+                            </option>
+                        <?php endforeach; ?>
+                    </select>
+                    <div class="text-xs text-muted" style="margin-top:5px;">When a saved customer buys from this category, POS can offer to add this service.</div>
+                </div>
+
                 <div class="form-group" style="margin-bottom: 0;">
                     <label style="display: flex; align-items: center; gap: 8px; cursor: pointer;">
                         <input type="checkbox" name="is_active" id="cat_is_active" value="1" checked style="width: 18px; height: 18px;">
@@ -413,6 +461,17 @@ function autoSuggestSlug(val) {
     }
 }
 
+function syncInstallServiceField(type) {
+    const group = document.getElementById('catInstallServiceGroup');
+    const select = document.getElementById('cat_install_service_id');
+    const isProductCategory = type === 'product';
+    if (group) group.style.display = isProductCategory ? '' : 'none';
+    if (select) {
+        select.disabled = !isProductCategory;
+        if (!isProductCategory) select.value = '';
+    }
+}
+
 function openNewCategoryModal(defaultType) {
     const type = defaultType || '<?= $defaultCreateType ?>';
     let title = 'Add Category';
@@ -435,6 +494,8 @@ function openNewCategoryModal(defaultType) {
     document.getElementById('cat_name_km').value = '';
     document.getElementById('cat_code').value = '';
     document.getElementById('cat_is_active').checked = true;
+    document.getElementById('cat_install_service_id').value = '';
+    syncInstallServiceField(type);
     openModal('categoryModal');
 }
 
@@ -465,6 +526,8 @@ function editCategory(btnOrCat) {
     document.getElementById('cat_name_km').value = cat.name_km || '';
     document.getElementById('cat_code').value = cat.code || '';
     document.getElementById('cat_is_active').checked = (cat.is_active == 1);
+    document.getElementById('cat_install_service_id').value = cat.install_service_id || '';
+    syncInstallServiceField(type);
     openModal('categoryModal');
 }
 

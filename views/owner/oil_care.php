@@ -12,6 +12,7 @@ require_once dirname(__DIR__, 2) . '/core/StockControl.php';
 
 Auth::requirePermission('oil_care.list');
 $pdo = Database::getInstance();
+$installServices = $pdo->query("SELECT id, name_en, category FROM services WHERE is_active = 1 AND (LOWER(COALESCE(category, '')) IN ('repair', 'maintenance', 'technical', 'oil_change') OR LOWER(name_en) LIKE '%oil%change%' OR LOWER(name_en) LIKE '%repair%' OR LOWER(name_en) LIKE '%replacement%' OR LOWER(name_en) LIKE '%tire%' OR LOWER(name_en) LIKE '%tyre%' OR LOWER(name_en) LIKE '%wiper%') ORDER BY name_en ASC, id ASC")->fetchAll(PDO::FETCH_ASSOC);
 
 $currentRole = Auth::getRole();
 $message = null;
@@ -63,6 +64,7 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST' && !isset($csrfError)) {
         $nameKm = trim($_POST['name_km'] ?? '');
         $categoryId = !empty($_POST['category_id']) ? (int)$_POST['category_id'] : null;
         $category = trim($_POST['category'] ?? '');
+        $installServiceId = !empty($_POST['install_service_id']) ? (int)$_POST['install_service_id'] : null;
         $brand = trim($_POST['brand'] ?? '');
         $unit = trim($_POST['unit'] ?? 'can');
         if (!Auth::canViewProfit()) {
@@ -117,6 +119,16 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST' && !isset($csrfError)) {
             }
         }
 
+        if (!$categoryError && $installServiceId !== null) {
+            $installServiceStmt = $pdo->prepare("SELECT id FROM services WHERE id = ? AND is_active = 1 AND (LOWER(COALESCE(category, '')) IN ('repair', 'maintenance', 'technical', 'oil_change') OR LOWER(name_en) LIKE '%oil%change%' OR LOWER(name_en) LIKE '%repair%' OR LOWER(name_en) LIKE '%replacement%' OR LOWER(name_en) LIKE '%tire%' OR LOWER(name_en) LIKE '%tyre%' OR LOWER(name_en) LIKE '%wiper%') LIMIT 1");
+            $installServiceStmt->execute([$installServiceId]);
+            if (!$installServiceStmt->fetchColumn()) {
+                $message = 'Choose an active technician repair service for this product.';
+                $messageType = 'danger';
+                $categoryError = true;
+            }
+        }
+
         if ($categoryError) {
             $activeTab = 'products';
         } elseif ($nameEn === '' || $sellPrice <= 0) {
@@ -164,11 +176,11 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST' && !isset($csrfError)) {
                         $stmt = $pdo->prepare("
                             UPDATE products SET 
                                 name_en = ?, name_km = ?, category = ?, category_id = ?, brand = ?, unit = ?,
-                                cost_price_usd = ?, price_usd = ?, price_khr = ?, stock_qty = ?, min_stock_alert = ?,
+                                cost_price_usd = ?, price_usd = ?, price_khr = ?, stock_qty = ?, min_stock_alert = ?, install_service_id = ?,
                                 image_path = ?, thumb_path = ?, image_updated_at = ?
                             WHERE id = ?
                         ");
-                        $stmt->execute([$nameEn, $nameKm, $category, $categoryId, $brand, $unit, $costPrice, $sellPrice, $priceKhr, $stockQty, $minAlert, $newImagePath, $newThumbPath, $newImageUpdated, $pId]);
+                        $stmt->execute([$nameEn, $nameKm, $category, $categoryId, $brand, $unit, $costPrice, $sellPrice, $priceKhr, $stockQty, $minAlert, $installServiceId, $newImagePath, $newThumbPath, $newImageUpdated, $pId]);
                     } elseif ($removeImage) {
                         // User chose to remove existing image
                         if ($oldImg || $oldThumb) {
@@ -177,29 +189,29 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST' && !isset($csrfError)) {
                         $stmt = $pdo->prepare("
                             UPDATE products SET 
                                 name_en = ?, name_km = ?, category = ?, category_id = ?, brand = ?, unit = ?,
-                                cost_price_usd = ?, price_usd = ?, price_khr = ?, stock_qty = ?, min_stock_alert = ?,
+                                cost_price_usd = ?, price_usd = ?, price_khr = ?, stock_qty = ?, min_stock_alert = ?, install_service_id = ?,
                                 image_path = NULL, thumb_path = NULL, image_updated_at = ?
                             WHERE id = ?
                         ");
-                        $stmt->execute([$nameEn, $nameKm, $category, $categoryId, $brand, $unit, $costPrice, $sellPrice, $priceKhr, $stockQty, $minAlert, date('Y-m-d H:i:s'), $pId]);
+                        $stmt->execute([$nameEn, $nameKm, $category, $categoryId, $brand, $unit, $costPrice, $sellPrice, $priceKhr, $stockQty, $minAlert, $installServiceId, date('Y-m-d H:i:s'), $pId]);
                     } else {
                         // Keep existing image
                         $stmt = $pdo->prepare("
                             UPDATE products SET 
                                 name_en = ?, name_km = ?, category = ?, category_id = ?, brand = ?, unit = ?,
-                                cost_price_usd = ?, price_usd = ?, price_khr = ?, stock_qty = ?, min_stock_alert = ?
+                                cost_price_usd = ?, price_usd = ?, price_khr = ?, stock_qty = ?, min_stock_alert = ?, install_service_id = ?
                             WHERE id = ?
                         ");
-                        $stmt->execute([$nameEn, $nameKm, $category, $categoryId, $brand, $unit, $costPrice, $sellPrice, $priceKhr, $stockQty, $minAlert, $pId]);
+                        $stmt->execute([$nameEn, $nameKm, $category, $categoryId, $brand, $unit, $costPrice, $sellPrice, $priceKhr, $stockQty, $minAlert, $installServiceId, $pId]);
                     }
                     audit_log('PRICE_CHANGE', "Updated catalog details/price for product '{$nameEn}' (Selling Price: $" . number_format($sellPrice, 2) . ")", 'product', (string)$pId);
                     $message = "Product '{$nameEn}' updated successfully!";
                 } else {
                     $stmt = $pdo->prepare("
-                        INSERT INTO products (name_en, name_km, category, category_id, brand, unit, cost_price_usd, price_usd, price_khr, stock_qty, min_stock_alert, image_path, thumb_path, image_updated_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        INSERT INTO products (name_en, name_km, category, category_id, brand, unit, cost_price_usd, price_usd, price_khr, stock_qty, min_stock_alert, install_service_id, image_path, thumb_path, image_updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ");
-                    $stmt->execute([$nameEn, $nameKm, $category, $categoryId, $brand, $unit, $costPrice, $sellPrice, $priceKhr, $stockQty, $minAlert, $newImagePath, $newThumbPath, $newImageUpdated]);
+                    $stmt->execute([$nameEn, $nameKm, $category, $categoryId, $brand, $unit, $costPrice, $sellPrice, $priceKhr, $stockQty, $minAlert, $installServiceId, $newImagePath, $newThumbPath, $newImageUpdated]);
                     $newProdId = (int)$pdo->lastInsertId();
                     record_stock_movement($pdo, $newProdId, 'in', (float)$stockQty, 0.0, (float)$stockQty, "Initial stock for {$nameEn}");
                     audit_log('PRODUCT_CREATED', "Added product '{$nameEn}' at $" . number_format($sellPrice, 2) . " with initial stock {$stockQty}", 'product', (string)$newProdId);
@@ -479,6 +491,10 @@ foreach ($allReminders as $rem) {
 
 // Fetch All Product Categories
 $productCategories = $pdo->query("SELECT * FROM categories WHERE type = 'product' AND is_active = 1 ORDER BY sort_order ASC, id ASC")->fetchAll();
+$installServiceMap = [];
+foreach ($installServices as $installService) {
+    $installServiceMap[(int)$installService['id']] = $installService;
+}
 $prodCatMap = [];
 foreach ($productCategories as $pc) {
     $prodCatMap['id_' . $pc['id']] = $pc;
@@ -2239,6 +2255,17 @@ include dirname(__DIR__) . '/layouts/header.php';
                     </div>
                 </div>
 
+                <div class="form-group" style="max-width: 520px;">
+                    <label class="form-label">Technician install service <span class="text-muted" style="font-weight: 400;">(optional)</span></label>
+                    <select name="install_service_id" id="prod_install_service_id" class="form-select">
+                        <option value="">Use product category default</option>
+                        <?php foreach ($installServices as $installService): ?>
+                            <option value="<?= (int)$installService['id'] ?>"><?= htmlspecialchars($installService['name_en'] . ' · ' . $installService['category'], ENT_QUOTES, 'UTF-8') ?></option>
+                        <?php endforeach; ?>
+                    </select>
+                    <div class="text-xs text-muted" style="margin-top:5px;">A product-specific selection overrides its category link. If neither is linked, POS will not ask about installation.</div>
+                </div>
+
                 <div class="grid grid-cols-2" style="gap: 16px;">
                     <?php if (Auth::canViewProfit()): ?>
                     <div class="form-group">
@@ -2697,6 +2724,7 @@ function openNewProductModal() {
     
     document.getElementById('prod_brand').value = '';
     document.getElementById('prod_unit').value = 'can (4L)';
+    document.getElementById('prod_install_service_id').value = '';
     const costInputNew = document.getElementById('prod_cost_price');
     if (costInputNew) costInputNew.value = '25.00';
     document.getElementById('prod_sell_price').value = '35.00';
@@ -2779,6 +2807,7 @@ function openEditProductModal(btnOrP) {
 
     document.getElementById('prod_brand').value = p.brand || '';
     document.getElementById('prod_unit').value = p.unit || 'unit';
+    document.getElementById('prod_install_service_id').value = p.install_service_id || '';
     const costInputEdit = document.getElementById('prod_cost_price');
     if (costInputEdit) costInputEdit.value = p.cost_price_usd ? parseFloat(p.cost_price_usd).toFixed(2) : '0.00';
     document.getElementById('prod_sell_price').value = p.price_usd ? parseFloat(p.price_usd).toFixed(2) : '0.00';

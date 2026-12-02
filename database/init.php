@@ -718,6 +718,15 @@ function initDatabase(bool $force = false): void {
         seedSampleData($pdo);
     }
 
+    // Run after sample seeding so a fresh install's seeded service IDs remain
+    // intact while still ensuring the optional install-service columns exist.
+    if (file_exists(__DIR__ . '/migrate_product_category_install_service.php')) {
+        require_once __DIR__ . '/migrate_product_category_install_service.php';
+        if (function_exists('migrateProductCategoryInstallService')) {
+            migrateProductCategoryInstallService();
+        }
+    }
+
     // Record init_database in schema_migrations
     if ($isSqlite) {
         $pdo->prepare("INSERT OR IGNORE INTO schema_migrations (migration) VALUES (?)")->execute(['init_database']);

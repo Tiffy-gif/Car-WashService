@@ -267,7 +267,9 @@ function compute_system_revision(PDO $pdo, int $userId = 0): array {
         $priceHash = $pdo->query("SELECT MD5(CONCAT(
             IFNULL((SELECT GROUP_CONCAT(CONCAT(service_id, ':', vehicle_type, ':', price_usd) ORDER BY service_id, vehicle_type) FROM service_prices), ''),
             '|',
-            IFNULL((SELECT GROUP_CONCAT(CONCAT(id, ':', price_usd) ORDER BY id) FROM products), '')
+            IFNULL((SELECT GROUP_CONCAT(CONCAT(id, ':', price_usd, ':', IFNULL(install_service_id, 0)) ORDER BY id) FROM products), ''),
+            '|',
+            IFNULL((SELECT GROUP_CONCAT(CONCAT(id, ':', IFNULL(install_service_id, 0)) ORDER BY id) FROM categories WHERE type = 'product'), '')
         ))")->fetchColumn();
 
         $userHash = $pdo->query("SELECT MD5(CONCAT(
@@ -1074,7 +1076,7 @@ if ($action === 'staff_logout') {
 if ($action === 'sync_catalog') {
     // 0. Categories (Active service & product categories from Category Control, sorted by sort_order)
     $categoriesRaw = $pdo->query("
-        SELECT id, type, code, name_en, name_km, icon, color, sort_order, is_active, updated_at, created_at 
+        SELECT id, type, code, name_en, name_km, icon, color, sort_order, is_active, install_service_id, updated_at, created_at
         FROM categories 
         WHERE is_active = 1 AND type IN ('service', 'product') 
         ORDER BY sort_order ASC, id ASC
@@ -1100,6 +1102,7 @@ if ($action === 'sync_catalog') {
             'color' => $c['color'],
             'sort_order' => (int)$c['sort_order'],
             'is_active' => (int)$c['is_active'],
+            'install_service_id' => !empty($c['install_service_id']) ? (int)$c['install_service_id'] : null,
             'updated_at' => $c['updated_at'] ?? $c['created_at'] ?? null
         ];
     }, $categoriesRaw);
@@ -1112,7 +1115,7 @@ if ($action === 'sync_catalog') {
     ")->fetchColumn();
 
     $catFingerprint = implode(';', array_map(function($c) {
-        return "{$c['id']}:{$c['type']}:{$c['code']}:{$c['name_en']}:{$c['name_km']}:{$c['icon']}:{$c['color']}:{$c['sort_order']}:{$c['is_active']}";
+        return "{$c['id']}:{$c['type']}:{$c['code']}:{$c['name_en']}:{$c['name_km']}:{$c['icon']}:{$c['color']}:{$c['sort_order']}:{$c['is_active']}:{$c['install_service_id']}";
     }, $categories));
     $categoriesVersion = md5($catFingerprint);
     $categoriesUpdatedAt = $latestCatTimestamp ?: date('Y-m-d H:i:s');
@@ -1150,9 +1153,10 @@ if ($action === 'sync_catalog') {
     }
 
     // 3. Products & Spare Parts
-    $productsRaw = $pdo->query("SELECT id, name_en, name_km, category, category_id, brand, unit, price_usd, price_khr, stock_qty, min_stock_alert, is_active, image_path, thumb_path, image_updated_at FROM products WHERE is_active = 1 ORDER BY category_id ASC, category ASC, id ASC")->fetchAll(PDO::FETCH_ASSOC);
+    $productsRaw = $pdo->query("SELECT id, name_en, name_km, category, category_id, install_service_id, brand, unit, price_usd, price_khr, stock_qty, min_stock_alert, is_active, image_path, thumb_path, image_updated_at FROM products WHERE is_active = 1 ORDER BY category_id ASC, category ASC, id ASC")->fetchAll(PDO::FETCH_ASSOC);
     $products = array_map(function($p) use ($catCodeToId, $catIdToCode) {
         $p['id'] = (int)$p['id'];
+        $p['install_service_id'] = !empty($p['install_service_id']) ? (int)$p['install_service_id'] : null;
         if ($p['category_id'] !== null && $p['category_id'] !== '') {
             $p['category_id'] = (int)$p['category_id'];
         } elseif (!empty($p['category'])) {
@@ -1509,6 +1513,10 @@ if ($action === 'get_active_service_visit') {
         echo json_encode(['success' => true, 'visit' => null]);
         exit;
     }
+
+    $serviceItemsStmt = $pdo->prepare("SELECT DISTINCT service_id FROM order_items WHERE order_id = ? AND item_type IN ('service', 'repair') AND service_id IS NOT NULL");
+    $serviceItemsStmt->execute([(int)$order['id']]);
+    $order['service_ids'] = array_map('intval', $serviceItemsStmt->fetchAll(PDO::FETCH_COLUMN));
 
     $currentTask = null;
     foreach (BayManager::getOrderTasksReadOnly($pdo, (int)$order['id'], $order) as $task) {

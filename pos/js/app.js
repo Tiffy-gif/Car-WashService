@@ -405,6 +405,7 @@ class PosApp {
     static currentCustomer = null; // { id, name, phone, plate, vehicle_type }
     static cart = []; // [ { id, type, name_en, name_km, price_usd, price_khr, qty, product_id, service_id } ]
     static visitAddContext = null;
+    static _pendingInstallServicePrompts = new Set();
     static currentDiscount = { type: 'none', value: 0 }; // type: 'none'|'percent'|'fixed', value: number
     static pointsApplied = false;
     static pointsToRedeem = 0;
@@ -5300,7 +5301,7 @@ class PosApp {
         this.openCustomerSelectModal();
     }
 
-    static async addServiceToCart(serviceId) {
+    static async addServiceToCart(serviceId, options = {}) {
         if (!this.hasRegisteredCustomer()) {
             this.requireRegisteredCustomerForServices();
             return;
@@ -5325,11 +5326,13 @@ class PosApp {
                     const question = visit.location?.type === 'bay'
                         ? `This car is in ${locationLabel}. Add this service to the current visit?`
                         : `This car is in the waiting queue. Add this service to the current visit?`;
-                    const confirmed = await this.showAppConfirm(question, 'Add service to current visit', {
-                        confirmLabel: 'Add',
-                        cancelLabel: 'Cancel'
-                    });
-                    if (!confirmed) return;
+                    if (!options.skipVisitPrompt) {
+                        const confirmed = await this.showAppConfirm(question, 'Add service to current visit', {
+                            confirmLabel: 'Add',
+                            cancelLabel: 'Cancel'
+                        });
+                        if (!confirmed) return;
+                    }
                     this.visitAddContext = {
                         order_id: Number(visit.order.id),
                         plate: this.normalizePlateForVisit(customerPlate),
@@ -5372,7 +5375,7 @@ class PosApp {
         }
 
         // Prevent accidental duplicate service selections (Task 2)
-        const existing = this.cart.find(it => it.type === 'service' && it.service_id === svc.id);
+        const existing = this.cart.find(it => it.type === 'service' && Number(it.service_id) === Number(svc.id));
         if (existing) {
             this.showCartToast(I18nManager.t('serviceAlreadyInCart') || 'សេវាកម្មនេះបានបញ្ចូលក្នុងកន្ត្រករួចរាល់ (Service already in cart)');
             return;
@@ -5395,7 +5398,24 @@ class PosApp {
         this.renderCart();
     }
 
-    static addProductToCart(productId) {
+    static getInstallServiceForProduct(product, catalog) {
+        const services = catalog?.services || [];
+        const productServiceId = Number(product?.install_service_id || 0);
+        if (productServiceId) {
+            return services.find(service => Number(service.id) === productServiceId) || null;
+        }
+
+        const categories = catalog?.categories || [];
+        const category = categories.find(cat => cat.type === 'product' && (
+            (product.category_id !== null && product.category_id !== undefined && String(cat.id) === String(product.category_id)) ||
+            (product.category && String(cat.code) === String(product.category))
+        ));
+        const serviceId = Number(category?.install_service_id || 0);
+        if (!serviceId) return null;
+        return services.find(service => Number(service.id) === serviceId) || null;
+    }
+
+    static async addProductToCart(productId) {
         const catalog = PosStorage.getCatalog();
         if (!catalog) return;
 
@@ -5449,6 +5469,49 @@ class PosApp {
         }
 
         this.renderCart();
+
+        // Offer technician installation only for a saved customer with a real vehicle.
+        // Walk-in product sales stay a normal product-only transaction.
+        const customer = this.currentCustomer;
+        const canOfferInstall = this.hasRegisteredCustomer() &&
+            !this.isWalkInGuestSelected() &&
+            Number(customer?.vehicle_id || 0) > 0 &&
+            String(customer?.plate || '').trim() !== '';
+        if (!canOfferInstall) return;
+
+        const installService = this.getInstallServiceForProduct(prod, catalog);
+        if (!installService) return;
+
+        const serviceAlreadyInCart = (this.cart || []).some(item =>
+            ['service', 'repair'].includes(item.type) && Number(item.service_id) === Number(installService.id)
+        );
+        if (serviceAlreadyInCart || this._pendingInstallServicePrompts.has(Number(installService.id))) return;
+
+        this._pendingInstallServicePrompts.add(Number(installService.id));
+        try {
+            let activeVisit = null;
+            try {
+                const visitResult = await PosApi.getActiveServiceVisit(customer.plate);
+                activeVisit = visitResult?.visit || null;
+            } catch (error) {
+                this.showToastNotice('Product added. Could not check the current vehicle visit, so no service was added.', 'warning');
+                return;
+            }
+
+            const serviceAlreadyOnVisit = (activeVisit?.order?.service_ids || []).some(id => Number(id) === Number(installService.id));
+            if (serviceAlreadyOnVisit) return;
+
+            const confirmed = await this.showAppConfirm(
+                `Do you want the technician to install ${prod.name_en || 'this product'}?`,
+                'Technician installation',
+                { confirmLabel: 'Yes, add service', cancelLabel: 'No, product only' }
+            );
+            if (!confirmed) return;
+
+            await this.addServiceToCart(Number(installService.id), { skipVisitPrompt: true });
+        } finally {
+            this._pendingInstallServicePrompts.delete(Number(installService.id));
+        }
     }
 
     static updateCartQty(index, delta) {

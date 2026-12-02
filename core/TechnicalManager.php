@@ -502,7 +502,16 @@ class TechnicalManager {
         if ($packageLiters <= 0) {
             throw new Exception('This product has no usable package size. Set its unit to a size such as can (4L) or liter.');
         }
-        $packagesUsed = (int)ceil($actualOilUsed / $packageLiters);
+        // A product sale already removes the purchased package from stock at
+        // order creation. Count that sold oil as the first source of workshop
+        // usage so completing the linked oil-change service does not deduct it
+        // a second time. Only usage above the sold volume consumes extra stock.
+        $soldOilStmt = $pdo->prepare("SELECT COALESCE(SUM(qty), 0) FROM order_items WHERE order_id = ? AND product_id = ? AND item_type IN ('product', 'spare_part')");
+        $soldOilStmt->execute([$orderId, $oilProductId]);
+        $soldPackages = max(0, (int)$soldOilStmt->fetchColumn());
+        $soldOilLiters = $soldPackages * $packageLiters;
+        $additionalOilLiters = max(0.0, $actualOilUsed - $soldOilLiters);
+        $packagesUsed = $additionalOilLiters > 0 ? (int)ceil($additionalOilLiters / $packageLiters) : 0;
         $prevStock = (int)$prod['stock_qty'];
         if ($prevStock < $packagesUsed) {
             throw new Exception("Insufficient stock: {$prod['name_en']} needs {$packagesUsed} package(s), but only {$prevStock} remain.");
@@ -515,9 +524,11 @@ class TechnicalManager {
             ->execute([$actualOilUsed, $orderId]);
 
         // Record shop supply usage without changing the customer's bill.
-        $pdo->prepare("UPDATE products SET stock_qty = ? WHERE id = ?")->execute([$newStock, $oilProductId]);
-        StockControl::addLedgerEntry($oilProductId, $prod['name_en'], 'used', (float)$packagesUsed, (float)$prevStock, (float)$newStock, $order['order_number'], "Engine oil usage {$actualOilUsed}L (deducted {$packagesUsed} package(s) of {$packageLiters}L) on Order {$order['order_number']}", $userId);
-        AuditLogger::log('OIL_ADJUSTED', "Technician {$userName} recorded {$actualOilUsed}L from {$prod['name_en']} on Order #{$orderId}; {$packagesUsed} package(s) deducted.", 'order', (string)$orderId, $userId, $userName);
+        if ($packagesUsed > 0) {
+            $pdo->prepare("UPDATE products SET stock_qty = ? WHERE id = ?")->execute([$newStock, $oilProductId]);
+            StockControl::addLedgerEntry($oilProductId, $prod['name_en'], 'used', (float)$packagesUsed, (float)$prevStock, (float)$newStock, $order['order_number'], "Engine oil usage {$actualOilUsed}L; {$soldPackages} package(s) were already sold on this order, so {$packagesUsed} additional package(s) of {$packageLiters}L were deducted.", $userId);
+        }
+        AuditLogger::log('OIL_ADJUSTED', "Technician {$userName} recorded {$actualOilUsed}L from {$prod['name_en']} on Order #{$orderId}; {$soldPackages} package(s) sold on this order covered {$soldOilLiters}L and {$packagesUsed} additional package(s) were deducted.", 'order', (string)$orderId, $userId, $userName);
 
         return [
             'success' => true,
@@ -525,7 +536,11 @@ class TechnicalManager {
             'actual_oil_used' => $actualOilUsed,
             'product_id' => $oilProductId,
             'packages_deducted' => $packagesUsed,
-            'message' => "Recorded {$actualOilUsed}L used and deducted {$packagesUsed} package(s) of {$prod['name_en']} from stock."
+            'sold_packages_credited' => $soldPackages,
+            'additional_oil_liters' => $additionalOilLiters,
+            'message' => $packagesUsed > 0
+                ? "Recorded {$actualOilUsed}L used; {$soldPackages} sold package(s) were credited and {$packagesUsed} additional package(s) of {$prod['name_en']} were deducted."
+                : "Recorded {$actualOilUsed}L used; the oil sold on this order covered the usage, so stock was not deducted again."
         ];
     }
 
