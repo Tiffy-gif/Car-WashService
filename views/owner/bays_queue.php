@@ -58,27 +58,11 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST' && !isset($csrfError)) {
         }
     }
 
-    // 2. Finish Car (Bay becomes Free & order moves to QC or handshake)
+    // Legacy whole-job completion is no longer supported. Washes are completed
+    // through the washer's persisted step-by-step workflow in POS.
     elseif ($action === 'finish_car') {
-        $bayId = !empty($_POST['bay_id']) ? (int)$_POST['bay_id'] : null;
-        $orderId = !empty($_POST['order_id']) ? (int)$_POST['order_id'] : 0;
-        $targetId = (int)($_POST['bay_id'] ?? $_POST['order_id'] ?? 0);
-        $tookLonger = isset($_POST['took_longer']) ? (int)$_POST['took_longer'] : null;
-        $reason = trim((string)($_POST['reason'] ?? ''));
-
-        if ($targetId <= 0 && $orderId <= 0) {
-            $message = 'Invalid bay or vehicle selected.';
-            $messageType = 'danger';
-        } else {
-            $res = BayManager::finishCar($pdo, $bayId, $orderId ?: $targetId, $currentUserId, $currentUserName, $currentUserRole, $tookLonger, $reason ?: null);
-            if (!empty($res['success'])) {
-                $message = $res['message'];
-                $messageType = 'success';
-            } else {
-                $message = $res['message'] ?? 'Could not finish vehicle.';
-                $messageType = 'danger';
-            }
-        }
+        $message = 'Use the Washer Command Center step-by-step workflow to complete a wash job.';
+        $messageType = 'danger';
     }
 
     // 2b. Finishing Pad QC Pass (Supervisor approves vehicle after physical inspection)
@@ -599,13 +583,10 @@ include dirname(__DIR__) . '/layouts/header.php';
                         </button>
                     <?php elseif ($isBusy && $car): ?>
                         <div style="display: flex; gap: 6px;">
-                            <button type="button" 
-                                    class="btn btn-primary btn-sm" 
-                                    style="flex: 1; background: var(--success); border-color: var(--success);"
-                                    onclick="openFinishModal(<?= $b['id'] ?>, <?= $car['order_id'] ?>, '<?= htmlspecialchars($car['plate_number'], ENT_QUOTES) ?>', <?= (int)$car['is_mixed'] ?>, <?= $isOil ? 1 : 0 ?>)">
-                                <i class="fa-solid fa-check-double mr-1"></i> 
-                                <?= $isOil ? (!empty($car['is_mixed']) ? 'Finish Lift &amp; Send to Wash' : 'Finish Mechanical Job') : 'Finish Wash (Send to QC)' ?>
-                            </button>
+                            <a class="btn btn-primary btn-sm" style="flex: 1;" href="<?= APP_URL ?>/pos/index.html#<?= $isOil ? 'mechanic' : 'washer' ?>" title="Complete through the role-specific workstation">
+                                <i class="fa-solid fa-arrow-up-right-from-square mr-1"></i>
+                                Continue in <?= $isOil ? 'Mechanic' : 'Washer' ?> Workstation
+                            </a>
                             <?php if ($canSupervisorOverride): ?>
                                 <button type="button" 
                                         class="btn btn-secondary btn-sm" 
@@ -949,21 +930,9 @@ include dirname(__DIR__) . '/layouts/header.php';
                             </div>
                         </div>
 
-                        <!-- QC Supervisor Actions -->
-                        <div style="display: flex; gap: 8px; align-items: center;">
-                            <form action="" method="POST" style="margin: 0;">
-                                <?= csrf_field() ?>
-                                <input type="hidden" name="action" value="qc_pass">
-                                <input type="hidden" name="order_id" value="<?= $q['order_id'] ?>">
-                                <button type="submit" class="btn btn-primary btn-sm" style="background: var(--success); border-color: var(--success); font-weight: 700;" title="Confirm all 5 checklist items pass and mark vehicle Ready for Pickup">
-                                    <i class="fa-solid fa-circle-check mr-1"></i> Pass QC
-                                </button>
-                            </form>
-
-                            <button type="button" class="btn btn-secondary btn-sm" style="color: var(--danger); border-color: #fca5a5; font-weight: 700;" onclick="openQcFailPrompt(<?= $q['order_id'] ?>, '<?= htmlspecialchars($q['plate_number'], ENT_QUOTES) ?>')">
-                                <i class="fa-solid fa-rotate-left mr-1"></i> Fail QC (Rework)
-                            </button>
-                        </div>
+                        <a class="btn btn-primary btn-sm" href="<?= APP_URL ?>/pos/index.html#washer">
+                            <i class="fa-solid fa-arrow-up-right-from-square mr-1"></i> Open Washer Command Center
+                        </a>
                     </div>
                 <?php endforeach; ?>
             </div>

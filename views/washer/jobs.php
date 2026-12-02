@@ -55,22 +55,6 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST' && isset($_POST['action']) 
         }
     }
 
-    // 2. Finish Wash (Bay becomes Free and order moves to Finishing Pad QC)
-    elseif ($action === 'finish_car' || ($action === 'update_status' && ($_POST['new_status'] ?? '') === 'finished')) {
-        $bayId = !empty($_POST['bay_id']) ? (int)$_POST['bay_id'] : null;
-        $orderId = !empty($_POST['order_id']) ? (int)$_POST['order_id'] : 0;
-        $targetId = (int)($_POST['bay_id'] ?? $_POST['order_id'] ?? 0);
-        $tookLonger = isset($_POST['took_longer']) ? (int)$_POST['took_longer'] : null;
-        $res = BayManager::finishCar($pdo, $bayId, $orderId ?: $targetId, (int)$washer['id'], $washer['full_name'] ?? 'Washer', 'washer', $tookLonger);
-        if (!empty($res['success'])) {
-            $msg = $res['message'];
-            $msgType = 'success';
-        } else {
-            $msg = $res['message'] ?? 'Could not finish wash.';
-            $msgType = 'danger';
-        }
-    }
-
     // 3. Start Washing
     elseif ($action === 'update_status' && ($_POST['new_status'] ?? '') === 'washing') {
         $orderId = (int)($_POST['order_id'] ?? 0);
@@ -208,16 +192,10 @@ include dirname(__DIR__) . '/layouts/header.php';
                     <?php endif; ?>
                 </div>
 
-                <?php if ($isBusy && $car): 
-                    $isMixed = !empty($car['is_mixed']);
-                ?>
-                    <button type="button" 
-                            class="btn btn-primary btn-sm" 
-                            style="width: 100%; background: var(--success); border-color: var(--success);"
-                            onclick="openWasherFinishModal(<?= $b['id'] ?>, <?= $car['order_id'] ?>, '<?= htmlspecialchars($car['plate_number'], ENT_QUOTES) ?>', <?= $isMixed ? 1 : 0 ?>)">
-                        <i class="fa-solid fa-clipboard-check mr-1"></i> 
-                        Finish Wash (Send to QC)
-                    </button>
+                <?php if ($isBusy && $car): ?>
+                    <a class="btn btn-primary btn-sm" style="width: 100%;" href="<?= APP_URL ?>/pos/index.html#washer">
+                        <i class="fa-solid fa-droplet mr-1"></i> Continue wash steps and QC
+                    </a>
                 <?php endif; ?>
             </div>
         <?php endforeach; ?>
@@ -388,16 +366,10 @@ include dirname(__DIR__) . '/layouts/header.php';
                                     <i class="fa-solid fa-play mr-1"></i> Start in Bay
                                 </button>
                             </form>
-                        <?php elseif ($job['status'] === 'washing'): 
-                            $isMixed = !empty($job['is_mixed']);
-                        ?>
-                            <button type="button" 
-                                    class="btn btn-primary btn-sm" 
-                                    style="background-color: var(--success); border-color: var(--success);"
-                                    onclick="openWasherFinishModal(<?= (int)($job['bay_id'] ?? 0) ?>, <?= $job['id'] ?>, '<?= htmlspecialchars($job['plate_number'], ENT_QUOTES) ?>', <?= $isMixed ? 1 : 0 ?>)">
-                                <i class="fa-solid fa-clipboard-check mr-1"></i> 
-                                Finish Wash (Send to QC)
-                            </button>
+                        <?php elseif ($job['status'] === 'washing'): ?>
+                            <a class="btn btn-primary btn-sm" href="<?= APP_URL ?>/pos/index.html#washer">
+                                <i class="fa-solid fa-droplet mr-1"></i> Continue wash steps and QC
+                            </a>
                         <?php else: ?>
                             <span class="text-xs text-muted" style="font-weight: 600;">
                                 <i class="fa-solid fa-circle-check" style="color: var(--success);"></i> <?= statusBadge($job['status']) ?>

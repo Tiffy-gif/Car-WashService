@@ -396,19 +396,6 @@ class PosApi {
     }
 
     /**
-     * Finish Car in Bay: Frees the bay and marks order "Ready to pay"
-     */
-    static async finishCar(bayId, orderId = null, staffId = null) {
-        const user = PosStorage.getUser();
-        const effectiveStaffId = staffId || user?.id || 1;
-        return await this.request('finish_car', {
-            bay_id: bayId,
-            order_id: orderId,
-            staff_id: effectiveStaffId
-        });
-    }
-
-    /**
      * Get Daily Totals Report from Central System
      */
     static async getDailyReport(date = null, posDeviceId = null) {
@@ -762,42 +749,22 @@ class PosApi {
         return await this.request('washer_handover_tech', { bay_id: bayId, order_id: orderId });
     }
 
-    /**
-     * Finish Wash: Frees bay, handles "took longer", and handshakes mixed orders
-     * Accepts explicit (bayId, orderId, tookLonger, reason) or legacy (bayOrOrderId, tookLonger, reason)
-     */
-    static async finishWasherCar(bayIdOrOrderId, orderIdOrTookLonger = null, tookLonger = null, reason = '') {
-        let bId = null;
-        let oId = null;
-        let tl = null;
-        let rsn = '';
+    static async supervisorWasherStep(bayId, orderId, operation, authorization) {
+        return await this.request('supervisor_washer_step', {
+            bay_id: bayId,
+            order_id: orderId,
+            operation,
+            manager_username: authorization?.username,
+            manager_pin: authorization?.pin
+        });
+    }
 
-        if (tookLonger !== null && typeof tookLonger === 'number') {
-            // New signature: finishWasherCar(bayId, orderId, tookLonger, reason)
-            bId = (bayIdOrOrderId && bayIdOrOrderId > 0) ? parseInt(bayIdOrOrderId, 10) : null;
-            oId = (orderIdOrTookLonger && orderIdOrTookLonger > 0) ? parseInt(orderIdOrTookLonger, 10) : null;
-            tl = tookLonger;
-            rsn = reason || '';
-        } else if (orderIdOrTookLonger !== null && typeof orderIdOrTookLonger === 'number' && orderIdOrTookLonger > 1) {
-            // Called with (bayId, orderId)
-            bId = (bayIdOrOrderId && bayIdOrOrderId > 0) ? parseInt(bayIdOrOrderId, 10) : null;
-            oId = parseInt(orderIdOrTookLonger, 10);
-            tl = (tookLonger === 0 || tookLonger === 1) ? tookLonger : null;
-            rsn = reason || '';
-        } else {
-            // Legacy signature: finishWasherCar(orderId, tookLonger, reason)
-            oId = (bayIdOrOrderId && bayIdOrOrderId > 0) ? parseInt(bayIdOrOrderId, 10) : null;
-            tl = (orderIdOrTookLonger === 0 || orderIdOrTookLonger === 1) ? orderIdOrTookLonger : null;
-            rsn = (typeof tookLonger === 'string') ? tookLonger : (reason || '');
-        }
-
-        const user = PosStorage.getUser();
-        return await this.request('finish_car', {
-            bay_id: bId,
-            order_id: oId,
-            took_longer: tl,
-            reason: rsn,
-            staff_id: user?.id || null
+    static async supervisorWasherHandover(bayId, orderId, authorization) {
+        return await this.request('supervisor_washer_handover_tech', {
+            bay_id: bayId,
+            order_id: orderId,
+            manager_username: authorization?.username,
+            manager_pin: authorization?.pin
         });
     }
 

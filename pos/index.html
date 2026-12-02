@@ -4055,43 +4055,6 @@
         </div>
     </div>
 
-    <!-- Modal: Washer / Tech Finish Job Prompt (Requirement 2 & 3: "took longer than expected?") -->
-    <div class="modal-backdrop" id="modalWasherFinish">
-        <div class="modal-content" style="max-width: 440px; text-align: center;">
-            <div class="modal-header" style="justify-content: center; position: relative;">
-                <h3 id="finishPromptTitle">Complete Job</h3>
-                <button type="button" class="btn-close-modal" id="btnCloseWasherFinishModal"
-                    style="position: absolute; right: 1rem;">&times;</button>
-            </div>
-            <div class="modal-body" style="padding: 1.5rem;">
-                <div style="font-size: 2.5rem; color: #f59e0b; margin-bottom: 0.75rem;">
-                    <i class="fa-solid fa-clock-rotate-left"></i>
-                </div>
-                <h4 style="font-size: 1.25rem; font-weight: 800; color: var(--text-main); margin-bottom: 0.5rem;"
-                    id="finishPromptVehicle">Vehicle --</h4>
-                <p style="font-size: 1.05rem; font-weight: 700; color: var(--text-main); margin-bottom: 1.25rem;"
-                    data-i18n="tookLongerQuestion">
-                    Did this job take longer than expected?
-                </p>
-                <input type="hidden" id="finishPromptTargetId">
-                <input type="hidden" id="finishPromptBayId" value="0">
-                <input type="hidden" id="finishPromptOrderId" value="0">
-                <input type="hidden" id="finishPromptIsMixed" value="0">
-                <input type="hidden" id="finishPromptRole" value="washer">
-                <div style="display: flex; gap: 1rem; justify-content: center;">
-                    <button type="button" class="btn btn-outline" id="btnFinishOnTime"
-                        style="flex: 1; padding: 0.75rem 1rem; font-weight: 700;">
-                        <i class="fa-solid fa-check mr-1 text-success"></i> No, on time
-                    </button>
-                    <button type="button" class="btn btn-warning" id="btnFinishTookLonger"
-                        style="flex: 1; padding: 0.75rem 1rem; font-weight: 800;">
-                        <i class="fa-solid fa-triangle-exclamation mr-1"></i> Yes, took longer
-                    </button>
-                </div>
-            </div>
-        </div>
-    </div>
-
     <!-- Modal: Request Parts from Warehouse (Requirement 3) -->
     <div class="modal-backdrop" id="modalRequestParts">
         <div class="modal-content" style="max-width: 460px;">
@@ -4104,6 +4067,7 @@
             </div>
             <div class="modal-body" style="padding: 1.25rem;">
                 <input type="hidden" id="partsReqOrderId">
+                <input type="hidden" id="partsReqTaskId">
                 <div
                     style="background: #f8fafc; border: 1px solid var(--border); border-radius: var(--radius-md); padding: 0.75rem; margin-bottom: 1rem;">
                     <span style="font-size: 0.82rem; color: var(--text-muted);">Vehicle:</span>

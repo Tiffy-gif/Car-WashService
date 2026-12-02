@@ -26,6 +26,7 @@ require_once __DIR__ . '/migrate_cashier_sessions_compatibility.php';
 require_once __DIR__ . '/migrate_profit_permission.php';
 require_once __DIR__ . '/migrate_oil_change_status.php';
 require_once __DIR__ . '/migrate_slip_print_tokens.php';
+require_once __DIR__ . '/migrate_service_part_requirements.php';
 
 /**
  * Run and verify all database schema migrations.
@@ -95,6 +96,7 @@ function runMigrations(bool $force = false): array {
         migrateProfitPermission($force);
         migrate_oil_change_status($pdo);
         migrateSlipPrintTokens($force);
+        migrateServicePartRequirements($force);
         $immSuccess = migrateImmutableLedgers($force, $pdo);
         if (!$immSuccess) {
             throw new RuntimeException("Immutable ledger triggers verification failed. Migration halted to prevent unprotected database operation.");

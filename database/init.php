@@ -34,6 +34,7 @@ function initDatabase(bool $force = false): void {
             'migrate_cashier_controls',
             'migrate_bank_stock_controls',
             'migrate_technical_warehouse',
+            'migrate_service_part_requirements',
             'migrate_notifications',
             'migrate_smart_queue',
             'migrate_performance_reports',
@@ -660,6 +661,12 @@ function initDatabase(bool $force = false): void {
         require_once __DIR__ . '/migrate_technical_warehouse.php';
         if (function_exists('migrateTechnicalWarehouse')) {
             migrateTechnicalWarehouse();
+        }
+    }
+    if (file_exists(__DIR__ . '/migrate_service_part_requirements.php')) {
+        require_once __DIR__ . '/migrate_service_part_requirements.php';
+        if (function_exists('migrateServicePartRequirements')) {
+            migrateServicePartRequirements();
         }
     }
     if (file_exists(__DIR__ . '/migrate_notifications.php')) {

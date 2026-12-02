@@ -324,8 +324,10 @@ class BayManager {
                    ) as display_customer_name,
                    o.customer_phone, o.status as order_status,
                    o.started_at, o.repair_status, o.is_mixed, o.estimated_duration_minutes,
-                   (SELECT ot.wash_step FROM order_tasks ot WHERE ot.order_id = o.id AND ot.task_type = 'wash' ORDER BY ot.sequence, ot.id LIMIT 1) AS wash_step,
-                   {$groupConcat} as service_names
+                   (SELECT ot.wash_step FROM order_tasks ot WHERE ot.order_id = o.id AND ot.task_type = 'wash' AND ot.status <> 'cancelled' ORDER BY ot.sequence, ot.id LIMIT 1) AS wash_step,
+                   " . ($isSqlite
+                       ? "GROUP_CONCAT(DISTINCT CASE WHEN oi.item_type IN ('service', 'repair') THEN oi.service_name END)"
+                       : "GROUP_CONCAT(DISTINCT CASE WHEN oi.item_type IN ('service', 'repair') THEN oi.service_name END SEPARATOR ', ')") . " as service_names
             FROM bays b
             LEFT JOIN orders o ON b.current_order_id = o.id
             LEFT JOIN customers c ON o.customer_id = c.id
@@ -612,6 +614,13 @@ class BayManager {
             return [];
         }
 
+        // Bay work comes only from valid service rows; product categories and
+        // legacy repair flags cannot create wash or technician jobs.
+        $serviceItemsStmt = $pdo->prepare("SELECT oi.*, s.category AS service_category FROM order_items oi INNER JOIN services s ON s.id = oi.service_id WHERE oi.order_id = ? AND oi.item_type IN ('service', 'repair') ORDER BY oi.id ASC");
+        $serviceItemsStmt->execute([$orderId]);
+        $serviceItems = $serviceItemsStmt->fetchAll(PDO::FETCH_ASSOC);
+        if (!$serviceItems) return [];
+
         $wasInTransaction = $pdo->inTransaction();
         $maxAttempts = (!$wasInTransaction) ? 3 : 1;
 
@@ -662,60 +671,30 @@ class BayManager {
                 }
 
                 // 3. Inspect items to determine task types
-                $itemsStmt = $pdo->prepare("
-                    SELECT oi.*, s.category as service_category, p.category as product_category
-                    FROM order_items oi
-                    LEFT JOIN services s ON oi.service_id = s.id
-                    LEFT JOIN products p ON oi.product_id = p.id
-                    WHERE oi.order_id = ?
-                ");
-                $itemsStmt->execute([$orderId]);
-                $items = $itemsStmt->fetchAll(PDO::FETCH_ASSOC);
+                // Classify ordered services only. Product fields do not route work.
+                $items = $serviceItems;
 
                 $hasWash = false;
                 $hasOil = false;
 
                 foreach ($items as $it) {
-                    $sc = $it['service_category'] ?? '';
-                    $pc = $it['product_category'] ?? '';
-                    $name = strtolower($it['service_name'] ?? '');
+                    $sc = strtolower(trim((string)($it['service_category'] ?? '')));
+                    $name = strtolower((string)($it['service_name'] ?? ''));
 
-                    if ($sc === 'wash' || $sc === 'detailing' || str_contains($name, 'wash') || str_contains($name, 'vacuum')) {
+                    if (in_array($sc, ['wash', 'washing', 'washing_services', 'detailing'], true) || str_contains($name, 'wash') || str_contains($name, 'vacuum')) {
                         $hasWash = true;
                     }
-                    if ($sc === 'repair' || $sc === 'maintenance' || $sc === 'care' ||
-                        in_array($pc, ['engine_oil', 'oil_filter', 'fluid', 'spare_part'], true) ||
+                    if (in_array($sc, ['repair', 'maintenance', 'care', 'oil', 'technical'], true) ||
                         str_contains($name, 'oil') || str_contains($name, 'filter') || str_contains($name, 'repair') ||
                         str_contains($name, 'tire') || str_contains($name, 'tyre') || str_contains($name, 'wheel balance')) {
                         $hasOil = true;
                     }
                 }
 
-                // Check repair status, mechanics, and repair notes
-                // Payment status must NEVER determine whether an order contains mechanical work!
-                $validRepairStatuses = ['waiting', 'waiting_tech', 'working', 'in_progress', 'finished'];
-                $orderRepairStatus = strtolower(trim((string)($order['repair_status'] ?? '')));
-                $hasValidRepairStatus = in_array($orderRepairStatus, $validRepairStatuses, true);
-
-                if (!empty($items)) {
-                    if (!$hasOil && !empty($order['repair_notes'])) {
-                        $hasOil = true;
-                    }
-                    $stmtMech = $pdo->prepare("SELECT COUNT(*) FROM order_mechanics WHERE order_id = ?");
-                    $stmtMech->execute([$orderId]);
-                    if (((int)$stmtMech->fetchColumn()) > 0) {
-                        $hasOil = true;
-                    }
-                } else {
-                    // Fallback for orders without order_items (historical or synthetic test orders)
-                    if ($hasValidRepairStatus || !empty($order['repair_notes']) || ((int)($order['is_mixed'] ?? 0) === 1)) {
-                        $hasOil = true;
-                    }
-                }
-
-                // If neither detected, default to car wash
+                // Do not invent a default wash task for unclassified services.
                 if (!$hasWash && !$hasOil) {
-                    $hasWash = true;
+                    if (!$wasInTransaction && $pdo->inTransaction()) $pdo->commit();
+                    return [];
                 }
 
                 $isMixed = ($hasWash && $hasOil) ? 1 : 0;
@@ -789,14 +768,6 @@ class BayManager {
      * Guarantees ZERO database writes on GET queue requests while preserving workflow sequence.
      */
     public static function getOrderTasksReadOnly(PDO $pdo, int $orderId, ?array $order = null): array {
-        $existing = $pdo->prepare("SELECT * FROM order_tasks WHERE order_id = ? ORDER BY sequence ASC, id ASC");
-        $existing->execute([$orderId]);
-        $tasks = $existing->fetchAll(PDO::FETCH_ASSOC);
-
-        if (!empty($tasks)) {
-            return $tasks;
-        }
-
         // If tasks have not yet been persisted to DB, synthesize in-memory without database writes
         if (!$order) {
             $ordStmt = $pdo->prepare("SELECT * FROM orders WHERE id = ?");
@@ -808,58 +779,40 @@ class BayManager {
             return [];
         }
 
+        $existing = $pdo->prepare("SELECT * FROM order_tasks WHERE order_id = ? ORDER BY sequence ASC, id ASC");
+        $existing->execute([$orderId]);
+        $tasks = $existing->fetchAll(PDO::FETCH_ASSOC);
+
         $itemsStmt = $pdo->prepare("
-            SELECT oi.*, s.category as service_category, p.category as product_category
+            SELECT oi.*, s.category as service_category
             FROM order_items oi
-            LEFT JOIN services s ON oi.service_id = s.id
-            LEFT JOIN products p ON oi.product_id = p.id
-            WHERE oi.order_id = ?
+            INNER JOIN services s ON oi.service_id = s.id
+            WHERE oi.order_id = ? AND oi.item_type IN ('service', 'repair')
+            ORDER BY oi.id ASC
         ");
         $itemsStmt->execute([$orderId]);
         $items = $itemsStmt->fetchAll(PDO::FETCH_ASSOC);
+        if (!$items) return [];
+        if (!empty($tasks)) return $tasks;
 
         $hasWash = false;
         $hasOil = false;
 
         foreach ($items as $it) {
-            $sc = $it['service_category'] ?? '';
-            $pc = $it['product_category'] ?? '';
-            $name = strtolower($it['service_name'] ?? '');
+            $sc = strtolower(trim((string)($it['service_category'] ?? '')));
+            $name = strtolower((string)($it['service_name'] ?? ''));
 
-            if ($sc === 'wash' || $sc === 'detailing' || str_contains($name, 'wash') || str_contains($name, 'vacuum')) {
+            if (in_array($sc, ['wash', 'washing', 'washing_services', 'detailing'], true) || str_contains($name, 'wash') || str_contains($name, 'vacuum')) {
                 $hasWash = true;
             }
-            if ($sc === 'repair' || $sc === 'maintenance' || $sc === 'care' ||
-                in_array($pc, ['engine_oil', 'oil_filter', 'fluid', 'spare_part'], true) ||
+            if (in_array($sc, ['repair', 'maintenance', 'care', 'oil', 'technical'], true) ||
                 str_contains($name, 'oil') || str_contains($name, 'filter') || str_contains($name, 'repair') ||
                 str_contains($name, 'tire') || str_contains($name, 'tyre') || str_contains($name, 'wheel balance')) {
                 $hasOil = true;
             }
         }
 
-        $validRepairStatuses = ['waiting', 'waiting_tech', 'working', 'in_progress', 'finished'];
-        $orderRepairStatus = strtolower(trim((string)($order['repair_status'] ?? '')));
-        $hasValidRepairStatus = in_array($orderRepairStatus, $validRepairStatuses, true);
-
-        if (!empty($items)) {
-            if (!$hasOil && !empty($order['repair_notes'])) {
-                $hasOil = true;
-            }
-            $stmtMech = $pdo->prepare("SELECT COUNT(*) FROM order_mechanics WHERE order_id = ?");
-            $stmtMech->execute([$orderId]);
-            if (((int)$stmtMech->fetchColumn()) > 0) {
-                $hasOil = true;
-            }
-        } else {
-            // Fallback for orders without order_items (historical or synthetic test orders)
-            if ($hasValidRepairStatus || !empty($order['repair_notes']) || ((int)($order['is_mixed'] ?? 0) === 1)) {
-                $hasOil = true;
-            }
-        }
-
-        if (!$hasWash && !$hasOil) {
-            $hasWash = true;
-        }
+        if (!$hasWash && !$hasOil) return [];
 
         $isMixed = ($hasWash && $hasOil);
         $simulated = [];
@@ -1004,7 +957,7 @@ class BayManager {
             FROM orders o
             LEFT JOIN customers c ON o.customer_id = c.id
             LEFT JOIN order_items oi ON o.id = oi.order_id
-            WHERE (o.status IN ('waiting', 'washing') OR (o.status = 'paid' AND (o.bay_id IS NULL OR o.bay_id = 0) AND o.finished_at IS NULL AND EXISTS (SELECT 1 FROM order_tasks ot WHERE ot.order_id = o.id AND ot.status IN ('waiting', 'ready_for_tech', 'in_progress'))))
+            WHERE (o.status IN ('waiting', 'washing') OR (o.status = 'paid' AND (o.bay_id IS NULL OR o.bay_id = 0) AND o.finished_at IS NULL AND EXISTS (SELECT 1 FROM order_tasks ot WHERE ot.order_id = o.id AND ot.status IN ('waiting', 'ready_for_tech', 'in_progress') AND ot.status <> 'cancelled')))
               AND (o.bay_id IS NULL OR o.bay_id = 0) AND (o.is_active = 1 OR o.is_active IS NULL)
               {$staleClause}
             GROUP BY o.id
@@ -1030,16 +983,21 @@ class BayManager {
             $activeTask = null;
             $allDone = true;
             foreach ($tasks as $t) {
-                if ($t['status'] !== 'completed') {
+                $taskStatus = strtolower(trim((string)($t['status'] ?? '')));
+                // Cancelled tasks are terminal too. Treating them as unfinished kept
+                // otherwise-complete orders visible in the Waiting Queue forever.
+                if (!in_array($taskStatus, ['completed', 'cancelled'], true)) {
                     $allDone = false;
-                    if ($activeTask === null && in_array($t['status'], ['waiting', 'ready_for_tech', 'in_progress'], true)) {
+                    if ($activeTask === null && in_array($taskStatus, ['waiting', 'ready_for_tech', 'in_progress'], true)) {
                         $activeTask = $t;
                     }
                 }
             }
 
-            // If order has no active waiting task (e.g., all tasks done), skip
-            if ($allDone && count($tasks) > 0) {
+            // If the order has no unfinished work (or no actionable task), do not
+            // advertise it as waiting. This also handles legacy rows whose work was
+            // completed but whose parent order status was not synchronized.
+            if (empty($tasks) || $allDone || $activeTask === null) {
                 continue;
             }
 
@@ -1319,6 +1277,7 @@ class BayManager {
             WHERE status IN ('waiting', 'washing')
               AND (bay_id IS NULL OR bay_id = 0)
               AND (is_active = 1 OR is_active IS NULL)
+              AND EXISTS (SELECT 1 FROM order_tasks ot WHERE ot.order_id = orders.id AND ot.status IN ('waiting', 'ready_for_tech', 'in_progress'))
               AND NOT (status = 'waiting' AND created_at < ?)
             ORDER BY id ASC{$forUpdate}
         ");
@@ -1345,7 +1304,7 @@ class BayManager {
         $stmt->execute([$parentOrderId]);
         foreach ($stmt->fetchAll(PDO::FETCH_COLUMN) as $addonOrderId) {
             $addonOrderId = (int)$addonOrderId;
-            $pdo->prepare("UPDATE order_tasks SET status = 'completed', completed_at = ?, updated_at = ? WHERE order_id = ? AND status NOT IN ('completed', 'pending_prereq')")
+            $pdo->prepare("UPDATE order_tasks SET status = 'completed', completed_at = ?, updated_at = ? WHERE order_id = ? AND status NOT IN ('completed', 'cancelled', 'pending_prereq')")
                 ->execute([$now, $now, $addonOrderId]);
             $pdo->prepare("UPDATE order_tasks SET status = 'completed', completed_at = ?, updated_at = ? WHERE order_id = ? AND status = 'pending_prereq'")
                 ->execute([$now, $now, $addonOrderId]);
@@ -1450,8 +1409,20 @@ class BayManager {
             $now = date('Y-m-d H:i:s');
             $arrivedAt = $order['arrived_at'] ?: $now;
 
-            // One order gets one wash task, even when it contains multiple wash services.
-            self::ensureOrderTasks($pdo, $orderId);
+            // Products and unclassified service lines do not enter a bay queue.
+            // One order gets one wash task even when it contains multiple wash services.
+            $orderTasks = self::ensureOrderTasks($pdo, $orderId);
+            $hasActionableServiceTask = false;
+            foreach ($orderTasks as $task) {
+                if (in_array(strtolower((string)($task['status'] ?? '')), ['waiting', 'ready_for_tech', 'in_progress'], true)) {
+                    $hasActionableServiceTask = true;
+                    break;
+                }
+            }
+            if (!$hasActionableServiceTask) {
+                if ($ownsTransaction) $pdo->rollBack();
+                return ['success' => false, 'error' => 'NO_SERVICE_TASK', 'message' => 'This order has no active wash or technician service to send to a bay.'];
+            }
 
             $pdo->prepare("
                 UPDATE orders SET
@@ -1534,7 +1505,7 @@ class BayManager {
     }
 
     /** Advance or undo the persisted washer workflow for a wash-bay job. */
-    public static function updateWasherStep(PDO $pdo, int $bayId, int $orderId, string $operation, int $userId, string $userName, string $userRole): array {
+    public static function updateWasherStep(PDO $pdo, int $bayId, int $orderId, string $operation, int $userId, string $userName, string $userRole, ?string $authorizationNote = null): array {
         self::ensureTables($pdo);
         if (!in_array($operation, ['advance', 'undo'], true)) {
             return ['success' => false, 'error' => 'INVALID_OPERATION', 'message' => 'Invalid wash step operation.'];
@@ -1552,7 +1523,7 @@ class BayManager {
                 return ['success' => false, 'error' => 'BAY_ORDER_MISMATCH', 'message' => 'This wash job is no longer assigned to this bay. Refresh the screen.'];
             }
 
-            $taskStmt = $pdo->prepare("SELECT * FROM order_tasks WHERE order_id = ? AND task_type = 'wash' ORDER BY sequence, id LIMIT 1" . $forUpdate);
+            $taskStmt = $pdo->prepare("SELECT * FROM order_tasks WHERE order_id = ? AND task_type = 'wash' AND status <> 'cancelled' ORDER BY sequence, id LIMIT 1" . $forUpdate);
             $taskStmt->execute([$orderId]);
             $task = $taskStmt->fetch(PDO::FETCH_ASSOC);
             if (!$task || !in_array($task['status'], ['in_progress', 'completed'], true)) {
@@ -1613,7 +1584,9 @@ class BayManager {
 
             $stepNames = ['Pre-rinse', 'Foam', 'Scrub', 'Dry & Shine', 'QC'];
             $stepName = $step > 0 ? $stepNames[$step - 1] : 'Ready';
-            $details = ($operation === 'undo' ? 'Washer undid ' : 'Washer completed ') . $stepName . " (step {$step}/5) on order #" . $order['order_number'];
+            $actorLabel = trim($userName) . ' (' . trim($userRole) . ')';
+            $details = $actorLabel . ($operation === 'undo' ? ' undid ' : ' completed ') . $stepName . " (step {$step}/5) on order #" . $order['order_number'];
+            if ($authorizationNote !== null && trim($authorizationNote) !== '') $details .= ' — ' . trim($authorizationNote);
             $pdo->prepare("INSERT INTO bay_history (order_id, bay_id, bay_name, plate_number, action, performed_by, performed_by_name, performed_by_role, details, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
                 ->execute([$orderId, $bayId, $bay['bay_name'], $order['plate_number'], $action, $userId, $userName, $userRole, $details, $now]);
 
@@ -1627,7 +1600,7 @@ class BayManager {
     }
 
     /** Release a QC-passed mixed visit from the wash bay into the technical queue. */
-    public static function handoverWasherJobToTech(PDO $pdo, int $bayId, int $orderId, int $userId, string $userName, string $userRole): array {
+    public static function handoverWasherJobToTech(PDO $pdo, int $bayId, int $orderId, int $userId, string $userName, string $userRole, ?string $authorizationNote = null): array {
         self::ensureTables($pdo);
         $ownsTransaction = !$pdo->inTransaction();
         if ($ownsTransaction) $pdo->beginTransaction();
@@ -1636,7 +1609,7 @@ class BayManager {
             $bayStmt = $pdo->prepare("SELECT * FROM bays WHERE id = ?" . $forUpdate);
             $bayStmt->execute([$bayId]);
             $bay = $bayStmt->fetch(PDO::FETCH_ASSOC);
-            $stepStmt = $pdo->prepare("SELECT wash_step FROM order_tasks WHERE order_id = ? AND task_type = 'wash' ORDER BY sequence, id LIMIT 1" . $forUpdate);
+            $stepStmt = $pdo->prepare("SELECT wash_step FROM order_tasks WHERE order_id = ? AND task_type = 'wash' AND status <> 'cancelled' ORDER BY sequence, id LIMIT 1" . $forUpdate);
             $stepStmt->execute([$orderId]);
             if (!$bay || $bay['bay_type'] !== 'wash' || (int)($bay['current_order_id'] ?? 0) !== $orderId || (int)$stepStmt->fetchColumn() !== 5) {
                 if ($ownsTransaction) $pdo->rollBack();
@@ -1662,8 +1635,10 @@ class BayManager {
             $orderStmt = $pdo->prepare('SELECT order_number, plate_number FROM orders WHERE id = ?');
             $orderStmt->execute([$orderId]);
             $order = $orderStmt->fetch(PDO::FETCH_ASSOC);
+            $details = trim($userName) . ' (' . trim($userRole) . ") handed order #{$order['order_number']} to the technical queue.";
+            if ($authorizationNote !== null && trim($authorizationNote) !== '') $details .= ' ' . trim($authorizationNote);
             $pdo->prepare("INSERT INTO bay_history (order_id, bay_id, bay_name, plate_number, action, performed_by, performed_by_name, performed_by_role, details, created_at) VALUES (?, ?, ?, ?, 'sent_to_tech', ?, ?, ?, ?, ?)")
-                ->execute([$orderId, $bayId, $bay['bay_name'], $order['plate_number'], $userId, $userName, $userRole, "Washer handed order #{$order['order_number']} to the technical queue.", $now]);
+                ->execute([$orderId, $bayId, $bay['bay_name'], $order['plate_number'], $userId, $userName, $userRole, $details, $now]);
             if ($ownsTransaction) $pdo->commit();
             return ['success' => true, 'order_id' => $orderId, 'message' => 'Vehicle handed over to the technical queue.'];
         } catch (Throwable $e) {
@@ -1760,6 +1735,9 @@ class BayManager {
 
         // 3. Child Tasks & Step Enforcement
         $tasks = self::ensureOrderTasks($pdo, $orderId);
+        if (empty($tasks)) {
+            return ['success' => false, 'error' => 'NO_SERVICE_TASK', 'message' => 'This order has no service requiring a bay. Products do not create bay jobs.'];
+        }
 
         $oilTask = null;
         $washTask = null;
@@ -1768,6 +1746,7 @@ class BayManager {
         $washInProgress = false;
 
         foreach ($tasks as $t) {
+            if (in_array(strtolower((string)($t['status'] ?? '')), ['completed', 'cancelled'], true)) continue;
             if ($t['task_type'] === 'oil_change') {
                 $oilTask = $t;
                 if ($t['status'] === 'in_progress') $oilInProgress = true;
@@ -1779,7 +1758,7 @@ class BayManager {
             }
         }
 
-        $hasMixedUncompleted = ($oilTask && $washTask && $oilTask['status'] !== 'completed' && $washTask['status'] !== 'completed');
+        $hasMixedUncompleted = ($oilTask && $washTask);
         $isMixedUnstarted = ($hasMixedUncompleted && !$oilInProgress && !$washInProgress);
         $isWashBay = ($bay['bay_type'] !== 'oil_change');
         $activeTask = null;
@@ -1833,7 +1812,7 @@ class BayManager {
         // Re-determine active task if not set above
         if (!$activeTask) {
             foreach ($tasks as $t) {
-                if ($t['status'] !== 'completed') {
+                if (!in_array(strtolower((string)($t['status'] ?? '')), ['completed', 'cancelled'], true)) {
                     $activeTask = $t;
                     break;
                 }
@@ -1854,7 +1833,7 @@ class BayManager {
         // Lift First — Wash Second: Gate wash bays against incomplete mechanical prerequisite if not unstarted
         if ($isWashBay && !$isMixedUnstarted) {
             foreach ($tasks as $t) {
-                if ($t['task_type'] === 'oil_change' && $t['status'] !== 'completed') {
+                if ($t['task_type'] === 'oil_change' && !in_array(strtolower((string)($t['status'] ?? '')), ['completed', 'cancelled'], true)) {
                     return [
                         'success' => false,
                         'error' => 'PREREQUISITE_STEP_INCOMPLETE',
@@ -2254,6 +2233,11 @@ class BayManager {
         $tookLongerOrReason = null,
         ?string $reason = null
     ): array {
+        // This legacy endpoint used to finish a whole bay job in one action,
+        // bypassing the washer step sequence and QC. Keep the method fail-closed
+        // for any stale internal caller; wash completion goes through updateWasherStep().
+        return ['success' => false, 'error' => 'LEGACY_FINISH_DISABLED', 'message' => 'Use the washer step-by-step flow and QC to finish a wash job.'];
+
         self::ensureTables($pdo);
 
         // Resolve argument polymorphism (supports 8-arg, 6-arg, and legacy 7-arg calling conventions)
@@ -2397,7 +2381,7 @@ class BayManager {
                         continue;
                     }
                     $currentTask = $t;
-                } elseif ($t['status'] !== 'completed') {
+                    } elseif (!in_array(strtolower((string)$t['status']), ['completed', 'cancelled'], true)) {
                     if ($isMechanicalBay && $t['task_type'] === 'wash') {
                         continue;
                     }
@@ -2415,7 +2399,7 @@ class BayManager {
             if ($currentTask) {
                 $nextTaskStmt = $pdo->prepare("
                     SELECT * FROM order_tasks 
-                    WHERE order_id = ? AND id != ? AND status != 'completed' 
+                    WHERE order_id = ? AND id != ? AND status NOT IN ('completed', 'cancelled')
                     ORDER BY sequence ASC, id ASC 
                     LIMIT 1
                 ");
@@ -2424,7 +2408,7 @@ class BayManager {
             } else {
                 $nextTaskStmt = $pdo->prepare("
                     SELECT * FROM order_tasks 
-                    WHERE order_id = ? AND status != 'completed' 
+                    WHERE order_id = ? AND status NOT IN ('completed', 'cancelled')
                     ORDER BY sequence ASC, id ASC 
                     LIMIT 1
                 ");
@@ -2838,6 +2822,11 @@ class BayManager {
     ): array {
         self::ensureTables($pdo);
 
+        // Wash completion and QC must happen through the persisted washer step
+        // workflow. This legacy finishing-pad action could mark QC passed in one
+        // request and bypass the required five steps.
+        return ['success' => false, 'error' => 'WASH_STEP_FLOW_REQUIRED', 'message' => 'Complete wash steps and QC from the Washer Command Center.'];
+
         if ($orderId <= 0) {
             return ['success' => false, 'error' => 'ORDER_ID_REQUIRED', 'message' => 'Valid order_id is required.'];
         }
@@ -3146,7 +3135,7 @@ class BayManager {
         }
 
         // 2. Check operational status & incomplete tasks (including QC)
-        $incompleteTasks = $pdo->prepare("SELECT COUNT(*) FROM order_tasks WHERE order_id = ? AND status != 'completed'");
+        $incompleteTasks = $pdo->prepare("SELECT COUNT(*) FROM order_tasks WHERE order_id = ? AND status NOT IN ('completed', 'cancelled')");
         $incompleteTasks->execute([$orderId]);
         $hasIncomplete = ((int)$incompleteTasks->fetchColumn()) > 0;
 
@@ -3665,6 +3654,16 @@ class BayManager {
             throw new RuntimeException("Cannot mark complete: Order #{$order['order_number']} is unpaid. Unpaid old orders can only be cancelled with a reason.");
         }
 
+        // A stale-order cleanup action must never be able to finish bay work.
+        // Generate service tasks first so legacy paid orders are checked too;
+        // cancelled tasks are terminal and do not block cleanup.
+        $tasks = self::ensureOrderTasks($pdo, $orderId);
+        foreach ($tasks as $task) {
+            if (!in_array(strtolower((string)($task['status'] ?? '')), ['completed', 'cancelled'], true)) {
+                throw new RuntimeException("Order #{$order['order_number']} still has active service work. Finish it through the Washer or Mechanic Workstation.");
+            }
+        }
+
         // Completing must NEVER change payment. Payment fields remain untouched.
         $upd = $pdo->prepare("
             UPDATE orders SET
@@ -3676,7 +3675,7 @@ class BayManager {
 
         // Complete any remaining order tasks
         try {
-            $pdo->prepare("UPDATE order_tasks SET status = 'completed', completed_at = CURRENT_TIMESTAMP WHERE order_id = ? AND status != 'completed'")->execute([$orderId]);
+            $pdo->prepare("UPDATE order_tasks SET status = 'completed', completed_at = CURRENT_TIMESTAMP WHERE order_id = ? AND status NOT IN ('completed', 'cancelled')")->execute([$orderId]);
         } catch (Throwable $e) {}
 
         // Log in audit log with manager's name

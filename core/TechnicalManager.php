@@ -55,10 +55,16 @@ class TechnicalManager {
 
         $technicalServices = [];
         $seenTechnicalServices = [];
+        $hasOrderedInspection = false;
         foreach ($orderItems as $it) {
             $name = trim((string)($it['service_name'] ?? ''));
             $nameLower = strtolower($name);
             $category = strtolower((string)($it['service_category'] ?? ''));
+            $isInspection = str_contains($nameLower, 'inspection') || str_contains($nameLower, 'safety check');
+            if ($isInspection || in_array($category, ['inspection', 'safety_inspection'], true)) {
+                $hasOrderedInspection = true;
+                continue;
+            }
             $isOil = str_contains($nameLower, 'oil change') || str_contains($nameLower, 'oil service');
             $isTire = str_contains($nameLower, 'tire') || str_contains($nameLower, 'tyre') || str_contains($nameLower, 'wheel balance');
             if (!$isOil && !$isTire && !in_array($category, ['repair', 'maintenance'], true)) continue;
@@ -123,7 +129,8 @@ class TechnicalManager {
         $inspectionStmt = $pdo->prepare("SELECT * FROM order_tasks WHERE order_id = ? AND task_type = 'inspection' ORDER BY sequence, id LIMIT 1");
         $inspectionStmt->execute([$orderId]);
         $inspectionTask = $inspectionStmt->fetch(PDO::FETCH_ASSOC);
-        if ($technicalServices && !$inspectionTask) {
+        $requiresInspection = !empty($technicalServices) || $hasOrderedInspection;
+        if ($requiresInspection && !$inspectionTask) {
             $maxSequence = (int)$pdo->query("SELECT COALESCE(MAX(sequence), 0) FROM order_tasks WHERE order_id = {$orderId} AND task_type IN ('oil_change', 'repair') AND status != 'cancelled'")->fetchColumn();
             $pdo->prepare("
                 INSERT INTO order_tasks (
@@ -131,18 +138,21 @@ class TechnicalManager {
                     assigned_user_id, parts_status, created_at, updated_at
                 ) VALUES (?, 'inspection', 'Guided Multi-Point Safety Inspection', ?, 'lane_2', 'waiting', ?, ?, 'none', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
             ")->execute([$orderId, $maxSequence + 1, $order['bay_id'] ?? 4, $techId]);
-        } elseif ($technicalServices && $inspectionTask && !in_array($inspectionTask['status'], ['completed', 'cancelled'], true)) {
+        } elseif ($requiresInspection && $inspectionTask && !in_array($inspectionTask['status'], ['completed', 'cancelled'], true)) {
             $maxSequence = (int)$pdo->query("SELECT COALESCE(MAX(sequence), 0) FROM order_tasks WHERE order_id = {$orderId} AND task_type IN ('oil_change', 'repair') AND status != 'cancelled'")->fetchColumn();
             $pdo->prepare("UPDATE order_tasks SET sequence = ?, lane = 'lane_2', updated_at = CURRENT_TIMESTAMP WHERE id = ?")
                 ->execute([$maxSequence + 1, (int)$inspectionTask['id']]);
-        } elseif (!$technicalServices && $inspectionTask && !in_array($inspectionTask['status'], ['completed', 'cancelled'], true)) {
+        } elseif (!$requiresInspection && $inspectionTask && !in_array($inspectionTask['status'], ['completed', 'cancelled'], true)) {
             $pdo->prepare("UPDATE order_tasks SET status = 'cancelled', updated_at = CURRENT_TIMESTAMP WHERE order_id = ? AND task_type = 'inspection' AND status NOT IN ('completed', 'cancelled')")
                 ->execute([$orderId]);
         }
 
         // Only orders with an ordered technical service require an inspection.
-        if ($technicalServices) {
+        if ($requiresInspection) {
             self::ensureDefaultChecklist($pdo, $orderId);
+            // Keep the task board in sync with already-recorded checklist results
+            // (including a page reload after the last checklist save).
+            self::completeInspectionTaskFromChecklist($pdo, $orderId, $techId, $techName);
         }
 
         AuditLogger::log('JOB_ORDER_CREATED', "Job Order {$jobUid} initialized with 2 simultaneous lanes (Oil/Mechanical & Guided Inspection) for vehicle {$order['plate_number']}", 'order', (string)$orderId, $techId, $techName ?? 'Technician');
@@ -228,6 +238,33 @@ class TechnicalManager {
         }
     }
 
+    /** Mark inspection complete once every required checklist result is recorded. */
+    private static function completeInspectionTaskFromChecklist(PDO $pdo, int $orderId, ?int $userId, ?string $userName): bool {
+        $check = self::validateInspectionChecklist($pdo, $orderId);
+        if (empty($check['passed']) || (int)($check['count'] ?? 0) === 0) {
+            return false;
+        }
+
+        // For a legacy checklist already completed before this sync was added,
+        // attribute completion to the technician who recorded its latest result.
+        $actorStmt = $pdo->prepare("SELECT checked_by_id, checked_by_name FROM inspection_checklists WHERE order_id = ? AND is_mandatory = 1 AND status != 'pending' ORDER BY checked_at DESC, id DESC LIMIT 1");
+        $actorStmt->execute([$orderId]);
+        $actor = $actorStmt->fetch(PDO::FETCH_ASSOC) ?: [];
+        if (!empty($actor['checked_by_id'])) $userId = (int)$actor['checked_by_id'];
+        if (!empty($actor['checked_by_name'])) $userName = (string)$actor['checked_by_name'];
+
+        $stmt = $pdo->prepare("UPDATE order_tasks
+            SET status = 'completed', completed_at = COALESCE(completed_at, CURRENT_TIMESTAMP),
+                completed_by_user_id = COALESCE(completed_by_user_id, ?), updated_at = CURRENT_TIMESTAMP
+            WHERE order_id = ? AND task_type = 'inspection' AND status NOT IN ('completed', 'cancelled')");
+        $stmt->execute([$userId, $orderId]);
+        if ($stmt->rowCount() > 0) {
+            AuditLogger::log('TASK_FINISHED', "Inspection task completed from recorded checklist results on Order #{$orderId}", 'order', (string)$orderId, $userId, $userName ?: 'Technician');
+            return true;
+        }
+        return false;
+    }
+
     /**
      * Start a specific task.
      */
@@ -248,6 +285,17 @@ class TechnicalManager {
             throw new Exception("Task ID {$taskId} not found.");
         }
 
+        $taskStatus = strtolower((string)($task['status'] ?? ''));
+        if (in_array($taskStatus, ['completed', 'cancelled'], true)) {
+            throw new Exception("Task '{$task['title']}' is {$taskStatus} and cannot be started.");
+        }
+        if ($taskStatus === 'in_progress') {
+            return ['success' => true, 'message' => "Task '{$task['title']}' is already in progress."];
+        }
+        if (!in_array($taskStatus, ['waiting', 'ready_for_tech'], true)) {
+            throw new Exception("Task '{$task['title']}' cannot be started from status '{$taskStatus}'.");
+        }
+
         $orderId = (int)$task['order_id'];
 
         $priorTaskStmt = $pdo->prepare("SELECT title FROM order_tasks WHERE order_id = ? AND sequence < ? AND task_type IN ('oil_change', 'repair', 'inspection') AND status NOT IN ('completed', 'cancelled') ORDER BY sequence, id LIMIT 1");
@@ -260,11 +308,15 @@ class TechnicalManager {
         // Enforce "No receipt, no wash/work"
         OrderGate::assertReceiptPrinted($pdo, $orderId, $managerPin, $overrideReason, $managerUsername, $userId, $userName, 'mechanic');
 
-        $pdo->prepare("
+        $startStmt = $pdo->prepare("
             UPDATE order_tasks 
             SET status = 'in_progress', started_at = COALESCE(started_at, CURRENT_TIMESTAMP), assigned_user_id = ?, updated_at = CURRENT_TIMESTAMP
-            WHERE id = ?
-        ")->execute([$userId, $taskId]);
+            WHERE id = ? AND status IN ('waiting', 'ready_for_tech')
+        ");
+        $startStmt->execute([$userId, $taskId]);
+        if ($startStmt->rowCount() !== 1) {
+            throw new Exception("Task '{$task['title']}' changed state. Refresh the workstation and try again.");
+        }
 
         // Keep order repair_status in 'working'
         $pdo->prepare("UPDATE orders SET repair_status = 'working', started_at = COALESCE(started_at, CURRENT_TIMESTAMP) WHERE id = ?")
@@ -334,6 +386,11 @@ class TechnicalManager {
         $orderId = (int)$item['order_id'];
         $unpassedCount = (int)$pdo->query("SELECT COUNT(*) FROM inspection_checklists WHERE order_id = {$orderId} AND is_mandatory = 1 AND status != 'pass'")->fetchColumn();
 
+        // The inspection task is the checklist work itself. Once every mandatory
+        // item has a valid result, finish that task using the signed-in inspector;
+        // the separate Finish Job action still cannot complete repair/oil tasks.
+        $inspectionTaskCompleted = self::completeInspectionTaskFromChecklist($pdo, $orderId, $userId, $userName);
+
         AuditLogger::log('INSPECTION_ITEM_UPDATED', "Inspection item '{$item['item_name']}' set to {$status}" . ($finalMeasurement !== null ? " (Measurement: {$finalMeasurement})" : '') . " by {$userName}", 'inspection', (string)$itemId, $userId, $userName);
 
         return [
@@ -341,6 +398,7 @@ class TechnicalManager {
             'item_id' => $itemId,
             'status' => $status,
             'all_passed' => ($unpassedCount === 0),
+            'inspection_task_completed' => $inspectionTaskCompleted,
             'message' => "Checklist item '{$item['item_name']}' updated to {$status}."
         ];
     }
@@ -492,6 +550,12 @@ class TechnicalManager {
         if ($task['status'] === 'completed') {
             throw new Exception("Task '{$task['title']}' is already completed.");
         }
+        if ($task['status'] === 'cancelled') {
+            throw new Exception("Task '{$task['title']}' was cancelled and cannot be completed.");
+        }
+        if ($task['status'] !== 'in_progress') {
+            throw new Exception("Start task '{$task['title']}' before completing it.");
+        }
 
         $orderId = (int)$task['order_id'];
 
@@ -514,12 +578,13 @@ class TechnicalManager {
                 self::adjustOilUsage($pdo, $orderId, $actualOilUsed, (int)$oilProductId, $userId, $userName);
             }
 
-            $pdo->prepare("
+            $finishStmt = $pdo->prepare("
                 UPDATE order_tasks
                 SET status = 'completed', completed_at = CURRENT_TIMESTAMP, completed_by_user_id = ?, updated_at = CURRENT_TIMESTAMP
-                WHERE id = ? AND status != 'completed'
-            ")->execute([$userId, $taskId]);
-            if ($pdo->rowCount() !== 1) {
+                WHERE id = ? AND status = 'in_progress'
+            ");
+            $finishStmt->execute([$userId, $taskId]);
+            if ($finishStmt->rowCount() !== 1) {
                 throw new Exception("Task '{$task['title']}' was already completed by another user.");
             }
             AuditLogger::log('TASK_FINISHED', "Technician completed task '{$task['title']}' (Lane: {$task['lane']}) on Order #{$orderId}", 'order_task', (string)$taskId, $userId, $userName);
@@ -571,31 +636,107 @@ class TechnicalManager {
             }
         }
 
-        // 3. Mark Order as Finished & Free Bay (hands over to wash queue if mixed)
-        $finishRes = BayManager::finishCar($pdo, null, $orderId, $userId, $userName, $userRole, $tookLonger);
-        if (empty($finishRes['success'])) {
-            throw new Exception($finishRes['message'] ?? 'Could not complete job order.');
+        // 3. Complete the technical bay transition directly. The washer's generic
+        // task sequencer is not suitable here: historical/cancelled wash or QC
+        // tasks must never become the next technician step.
+        $ownsTransaction = !$pdo->inTransaction();
+        if ($ownsTransaction) $pdo->beginTransaction();
+        try {
+            $forUpdate = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'mysql' ? ' FOR UPDATE' : '';
+            $orderStmt = $pdo->prepare("SELECT * FROM orders WHERE id = ?" . $forUpdate);
+            $orderStmt->execute([$orderId]);
+            $order = $orderStmt->fetch(PDO::FETCH_ASSOC);
+            if (!$order) throw new Exception('Order not found. Refresh the workstation and try again.');
+            if (in_array((string)$order['status'], ['finished', 'paid', 'cancelled'], true)
+                || (string)($order['repair_status'] ?? '') === 'finished') {
+                throw new Exception("Order #{$orderId} has already been completed.");
+            }
+
+            $washStmt = $pdo->prepare("SELECT COUNT(*) FROM order_items oi LEFT JOIN services s ON s.id = oi.service_id
+                WHERE oi.order_id = ? AND oi.item_type IN ('service', 'repair')
+                  AND (LOWER(COALESCE(s.category, '')) IN ('wash', 'washing', 'washing_services', 'detailing')
+                       OR LOWER(COALESCE(oi.service_name, '')) LIKE '%wash%'
+                       OR LOWER(COALESCE(oi.service_name, '')) LIKE '%vacuum%')");
+            $washStmt->execute([$orderId]);
+            $hasWashService = (int)$washStmt->fetchColumn() > 0;
+
+            $bayStmt = $pdo->prepare("SELECT * FROM bays WHERE current_order_id = ? OR (id = ? AND current_order_id = ?)" . $forUpdate);
+            $bayStmt->execute([$orderId, (int)($order['bay_id'] ?? 0), $orderId]);
+            $bay = $bayStmt->fetch(PDO::FETCH_ASSOC) ?: null;
+            if (!$bay) {
+                throw new Exception('This vehicle is not assigned to a technical bay. Refresh the workstation and assign it before finishing.');
+            }
+            $now = date('Y-m-d H:i:s');
+            $bayId = $bay ? (int)$bay['id'] : null;
+            $bayName = $bay ? (string)$bay['bay_name'] : 'Technical Bay';
+
+            if ($hasWashService) {
+                // Reuse the order's single wash job (including a legacy completed
+                // row) and unblock it only after all technician work is complete.
+                $washTaskStmt = $pdo->prepare("SELECT id FROM order_tasks WHERE order_id = ? AND task_type = 'wash' ORDER BY sequence, id LIMIT 1" . $forUpdate);
+                $washTaskStmt->execute([$orderId]);
+                $washTaskId = (int)$washTaskStmt->fetchColumn();
+                if ($washTaskId > 0) {
+                    $pdo->prepare("UPDATE order_tasks SET status = 'waiting', wash_step = 0, bay_id = NULL, started_at = NULL, completed_at = NULL, completed_by_user_id = NULL, updated_at = ? WHERE id = ?")
+                        ->execute([$now, $washTaskId]);
+                } else {
+                    $seqStmt = $pdo->prepare("SELECT COALESCE(MAX(sequence), 0) + 1 FROM order_tasks WHERE order_id = ?");
+                    $seqStmt->execute([$orderId]);
+                    $sequence = (int)$seqStmt->fetchColumn();
+                    $insertWash = $pdo->prepare("INSERT INTO order_tasks (order_id, task_type, title, sequence, status, created_at, updated_at) VALUES (?, 'wash', 'Car Wash Service', ?, 'waiting', ?, ?)");
+                    $insertWash->execute([$orderId, $sequence, $now, $now]);
+                    $washTaskId = (int)$pdo->lastInsertId();
+                }
+                $qcStmt = $pdo->prepare("SELECT id FROM order_tasks WHERE order_id = ? AND task_type = 'qc' ORDER BY sequence, id LIMIT 1" . $forUpdate);
+                $qcStmt->execute([$orderId]);
+                $qcTaskId = (int)$qcStmt->fetchColumn();
+                if ($qcTaskId > 0) {
+                    $pdo->prepare("UPDATE order_tasks SET status = 'pending_prereq', bay_id = NULL, started_at = NULL, completed_at = NULL, completed_by_user_id = NULL, updated_at = ? WHERE id = ?")
+                        ->execute([$now, $qcTaskId]);
+                } else {
+                    $seqStmt = $pdo->prepare("SELECT COALESCE(MAX(sequence), 0) + 1 FROM order_tasks WHERE order_id = ?");
+                    $seqStmt->execute([$orderId]);
+                    $pdo->prepare("INSERT INTO order_tasks (order_id, task_type, title, sequence, status, created_at, updated_at) VALUES (?, 'qc', 'Finishing Pad Quality Control (QC)', ?, 'pending_prereq', ?, ?)")
+                        ->execute([$orderId, (int)$seqStmt->fetchColumn(), $now, $now]);
+                }
+                $pdo->prepare("UPDATE orders SET status = 'waiting', repair_status = 'finished', bay_id = NULL WHERE id = ?")
+                    ->execute([$orderId]);
+                $action = 'sent_to_wash_queue';
+                $details = "Technician {$userName} completed the ordered technical work for order #{$order['order_number']}; vehicle released to the wash queue.";
+                $message = 'Technical service finished. Vehicle has joined the Wash Queue.';
+            } else {
+                $pdo->prepare("UPDATE orders SET status = 'finished', repair_status = CASE WHEN repair_status IS NOT NULL THEN 'finished' ELSE repair_status END, finished_at = COALESCE(finished_at, ?), bay_id = NULL WHERE id = ?")
+                    ->execute([$now, $orderId]);
+                $action = 'finished';
+                $details = "Technician {$userName} completed the ordered technical work for order #{$order['order_number']}; vehicle is ready for pickup.";
+                $message = 'Technical job completed. Vehicle is ready for pickup.';
+            }
+
+            if ($bayId !== null) {
+                $pdo->prepare("UPDATE bays SET status = 'free', current_order_id = NULL, occupied_at = NULL, last_freed_at = ?, updated_at = ? WHERE id = ? AND current_order_id = ?")
+                    ->execute([$now, $now, $bayId, $orderId]);
+            } else {
+                $pdo->prepare("UPDATE bays SET status = 'free', current_order_id = NULL, occupied_at = NULL, last_freed_at = ?, updated_at = ? WHERE current_order_id = ?")
+                    ->execute([$now, $now, $orderId]);
+            }
+
+            $pdo->prepare("INSERT INTO bay_history (order_id, bay_id, bay_name, plate_number, action, performed_by, performed_by_name, performed_by_role, details, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+                ->execute([$orderId, $bayId, $bayName, $order['plate_number'] ?? '', $action, $userId, $userName, $userRole, $details, $now]);
+
+            // Pending requests remain pending for Stock Control; finishing work
+            // must not approve or reject them.
+            $pendingPartsStmt = $pdo->prepare("SELECT COUNT(*) FROM parts_requests WHERE order_id = ? AND status = 'pending'");
+            $pendingPartsStmt->execute([$orderId]);
+            $pdo->prepare("UPDATE orders SET has_pending_parts_request = ? WHERE id = ?")
+                ->execute([(int)$pendingPartsStmt->fetchColumn() > 0 ? 1 : 0, $orderId]);
+
+            AuditLogger::log('JOB_ORDER_FINISHED', "Technician {$userName} finished Job Order on vehicle Order #{$orderId}. All mandatory checklist items verified.", 'order', (string)$orderId, $userId, $userName, $userRole);
+            if ($ownsTransaction) $pdo->commit();
+            return ['success' => true, 'order_id' => $orderId, 'is_handshake' => $hasWashService, 'message' => $message];
+        } catch (Throwable $e) {
+            if ($ownsTransaction && $pdo->inTransaction()) $pdo->rollBack();
+            throw $e;
         }
-
-        // Pending requests remain under Stock Control review.
-        $pendingPartsStmt = $pdo->prepare("SELECT COUNT(*) FROM parts_requests WHERE order_id = ? AND status = 'pending'");
-        $pendingPartsStmt->execute([$orderId]);
-        $hasPendingParts = (int)$pendingPartsStmt->fetchColumn() > 0;
-        $pdo->prepare("UPDATE orders SET has_pending_parts_request = ? WHERE id = ?")
-            ->execute([$hasPendingParts ? 1 : 0, $orderId]);
-
-        AuditLogger::log('JOB_ORDER_FINISHED', "Technician {$userName} finished Job Order on vehicle Order #{$orderId}. All mandatory checklist items verified.", 'order', (string)$orderId, $userId, $userName, $userRole);
-
-        $msg = !empty($finishRes['is_handshake'])
-            ? "Mechanical service finished! Vehicle has joined the Wash Queue."
-            : "Technical Job Order completed! Vehicle is ready for cashier checkout.";
-
-        return [
-            'success' => true,
-            'order_id' => $orderId,
-            'is_handshake' => !empty($finishRes['is_handshake']),
-            'message' => $msg
-        ];
     }
 
     /**
@@ -650,7 +791,7 @@ class TechnicalManager {
         if ($taskId) {
             $pdo->prepare("UPDATE order_tasks SET parts_status = 'waiting_parts' WHERE id = ?")->execute([$taskId]);
         } else {
-            $pdo->prepare("UPDATE order_tasks SET parts_status = 'waiting_parts' WHERE order_id = ? AND status != 'completed'")->execute([$orderId]);
+            $pdo->prepare("UPDATE order_tasks SET parts_status = 'waiting_parts' WHERE order_id = ? AND status NOT IN ('completed', 'cancelled')")->execute([$orderId]);
         }
 
         AuditLogger::log('PARTS_REQUESTED', "Technician {$userName} requested {$qty}x '{$prod['name_en']}' for Order #{$orderId} ({$reqUid})", 'parts_request', $reqUid, $userId, $userName);

@@ -530,14 +530,13 @@ $ACTION_PERMISSIONS = [
     'mark_arrived' => ['bays.arrive'],
     'assign_bay' => ['bays.assign'],
     'assign_car_to_bay' => ['bays.assign'],
-    'finish_car' => ['bays.finish'],
-    'finish_job' => ['bays.finish'],
-    'finish_bay' => ['bays.finish'],
     'pass_qc' => ['bays.finish', 'pos.access', 'orders.change_status'],
     'qc_pass' => ['bays.finish', 'pos.access', 'orders.change_status'],
     'qc_fail' => ['bays.finish', 'pos.access', 'orders.change_status'],
     'washer_step' => ['bays.finish', 'washer_jobs.update'],
     'washer_handover_tech' => ['bays.finish', 'washer_jobs.update'],
+    'supervisor_washer_step' => ['bays.finish', 'pos.access'],
+    'supervisor_washer_handover_tech' => ['bays.finish', 'pos.access'],
     'move_queue_car' => ['bays.move_queue'],
     'queue_move_up' => ['bays.move_queue'],
     'get_wait_times' => ['bays.view', 'pos.access'],
@@ -684,7 +683,7 @@ if (!in_array($action, $DEVICE_ONLY_ACTIONS, true)) {
             'process_refund', 'cancel_order',
             'shift_start', 'edit_opening_float', 'record_cash_movement', 'open_drawer_no_sale',
             'customer_arrived', 'mark_arrived', 'appointment_arrived', 'assign_bay', 'assign_car_to_bay',
-            'finish_car', 'finish_job', 'finish_bay', 'pass_qc', 'qc_pass', 'qc_fail',
+            'pass_qc', 'qc_pass', 'qc_fail', 'supervisor_washer_step', 'supervisor_washer_handover_tech',
             'move_queue_car', 'queue_move_up'
         ];
         if (in_array($action, $restrictedOnClosedDay, true)) {
@@ -3446,8 +3445,8 @@ if ($action === 'get_queue') {
                (SELECT GROUP_CONCAT(ow.washer_id) FROM order_washers ow WHERE ow.order_id = o.id) as washer_ids,
                (SELECT GROUP_CONCAT(u.full_name SEPARATOR ', ') FROM order_mechanics om JOIN users u ON om.mechanic_id = u.id WHERE om.order_id = o.id) as mechanic_names,
                (SELECT GROUP_CONCAT(om.mechanic_id) FROM order_mechanics om WHERE om.order_id = o.id) as mechanic_ids,
-               (SELECT ot.task_type FROM order_tasks ot WHERE ot.order_id = o.id AND ot.status != 'completed' ORDER BY ot.sequence ASC LIMIT 1) as current_task_type,
-               (SELECT ot.title FROM order_tasks ot WHERE ot.order_id = o.id AND ot.status != 'completed' ORDER BY ot.sequence ASC LIMIT 1) as current_task_title
+               (SELECT ot.task_type FROM order_tasks ot WHERE ot.order_id = o.id AND ot.status NOT IN ('completed', 'cancelled') ORDER BY ot.sequence ASC LIMIT 1) as current_task_type,
+               (SELECT ot.title FROM order_tasks ot WHERE ot.order_id = o.id AND ot.status NOT IN ('completed', 'cancelled') ORDER BY ot.sequence ASC LIMIT 1) as current_task_title
         FROM orders o
         WHERE (DATE(o.created_at) = CURDATE() OR DATE(o.paid_at) = CURDATE() OR DATE(o.finished_at) = CURDATE() OR o.status IN ('waiting', 'washing')) AND o.status != 'cancelled'
         ORDER BY CASE o.status
@@ -3599,91 +3598,7 @@ if ($action === 'assign_bay' || $action === 'assign_car_to_bay') {
 // ========================================================
 // ACTION: finish_car / finish_job
 // Frees the bay and marks order "Ready to pay"
-// ========================================================
-if ($action === 'finish_car' || $action === 'finish_job' || $action === 'finish_bay') {
-    // POS API intentionally strips client-controlled staff IDs. Attribute the
-    // completion to the authenticated staff session instead.
-    $staffId = (int)($sessionUser['id'] ?? 0);
-    $stfUser = BayManager::getRealStaffUser($pdo, $staffId);
-
-    if (!$stfUser) {
-        http_response_code(401);
-        echo json_encode(['success' => false, 'error' => 'STAFF_NOT_FOUND', 'message' => 'Unauthorized: Invalid or inactive staff user']);
-        exit;
-    }
-
-    $allowedFinishRoles = ['washer', 'mechanic', 'technical', 'cashier', 'manager', 'owner'];
-    if (!in_array($stfUser['effective_role'], $allowedFinishRoles, true)) {
-        http_response_code(403);
-        echo json_encode(['success' => false, 'error' => 'FORBIDDEN', 'message' => 'Staff role not permitted to finish jobs']);
-        exit;
-    }
-
-    $bayId = (isset($inputData['bay_id']) || isset($_POST['bay_id'])) ? (int)($inputData['bay_id'] ?? $_POST['bay_id']) : null;
-    $orderId = (int)($inputData['order_id'] ?? $_POST['order_id'] ?? 0);
-
-    // If order_id was not explicitly provided but bay_id was, resolve order_id strictly from that bay
-    if ($orderId <= 0 && $bayId !== null && $bayId > 0) {
-        $bayCheckStmt = $pdo->prepare("SELECT current_order_id FROM bays WHERE id = ?");
-        $bayCheckStmt->execute([$bayId]);
-        $orderId = (int)$bayCheckStmt->fetchColumn();
-    }
-
-    if ($orderId <= 0) {
-        http_response_code(400);
-        echo json_encode(['success' => false, 'error' => 'ORDER_ID_REQUIRED', 'message' => 'Valid order_id is required']);
-        exit;
-    }
-
-    $tookLonger = isset($inputData['took_longer']) ? (int)$inputData['took_longer'] : (isset($_POST['took_longer']) ? (int)$_POST['took_longer'] : null);
-    $reason = trim((string)($inputData['reason'] ?? $_POST['reason'] ?? ''));
-
-    $res = BayManager::finishCar($pdo, $bayId, $orderId, $stfUser['id'], $stfUser['full_name'], $stfUser['effective_role'], $tookLonger, $reason);
-    // Cashier's "Complete Wash & QC" action represents the full handoff. The
-    // washer action still sends the vehicle to the dedicated QC queue, while a
-    // cashier completion immediately records the QC sign-off and frees the bay.
-    if (!empty($res['success']) && !empty($res['to_qc']) && in_array($stfUser['effective_role'], ['cashier', 'manager', 'owner'], true)) {
-        $qcResult = BayManager::passQc(
-            $pdo,
-            $orderId,
-            (int)$stfUser['id'],
-            (string)$stfUser['full_name'],
-            (string)$stfUser['effective_role'],
-            [],
-            'Wash and QC completed by cashier.'
-        );
-        if (!empty($qcResult['success'])) {
-            $res = array_merge($res, $qcResult, [
-                'success' => true,
-                'is_handshake' => false,
-                'to_qc' => false,
-                'order_status' => $qcResult['status'] ?? 'finished',
-                'completed_by' => $stfUser['full_name'],
-                'message' => $qcResult['message'] ?? 'Wash and QC completed. Vehicle is ready for pickup.'
-            ]);
-        } else {
-            $res = array_merge($res, [
-                'success' => false,
-                'error' => $qcResult['error'] ?? 'QC_COMPLETION_FAILED',
-                'message' => $qcResult['message'] ?? 'Wash finished, but QC sign-off failed. Refresh the queue and complete QC.'
-            ]);
-        }
-    }
-    if (!$res['success']) {
-        $err = $res['error'] ?? '';
-        if (in_array($err, ['BAY_ORDER_MISMATCH', 'BAY_ALREADY_FREE', 'ORDER_ALREADY_COMPLETED', 'CONCURRENT_MODIFICATION'], true)) {
-            http_response_code(409); // Conflict
-        } elseif (in_array($err, ['ORDER_NOT_FOUND', 'BAY_NOT_FOUND'], true)) {
-            http_response_code(404); // Not Found
-        } elseif ($err === 'MANDATORY_INSPECTION_INCOMPLETE') {
-            http_response_code(422); // Unprocessable Entity
-        } else {
-            http_response_code(400);
-        }
-    }
-    echo json_encode($res);
-    exit;
-}
+// Legacy finish_car/finish_job/finish_bay actions are intentionally removed.
 
 // ========================================================
 // ACTION: pass_qc / qc_pass
@@ -3691,16 +3606,11 @@ if ($action === 'finish_car' || $action === 'finish_job' || $action === 'finish_
 // ========================================================
 if ($action === 'pass_qc' || $action === 'qc_pass') {
     $orderId = (int)($inputData['order_id'] ?? $_POST['order_id'] ?? 0);
-    $staffId = (int)($inputData['staff_id'] ?? $_POST['staff_id'] ?? $sessionUser['id'] ?? 0);
-    $stfUser = BayManager::getRealStaffUser($pdo, $staffId);
+    $stfUser = BayManager::getRealStaffUser($pdo, (int)($sessionUser['id'] ?? 0)) ?: $sessionUser;
 
-    if (!$stfUser) {
-        $stfUser = $sessionUser;
-    }
-
-    $userId = (int)($stfUser['id'] ?? $sessionUser['id'] ?? 1);
-    $userName = (string)($stfUser['full_name'] ?? ($sessionUser['full_name'] ?? 'Staff'));
-    $userRole = (string)($stfUser['effective_role'] ?? ($sessionUser['role'] ?? 'cashier'));
+    $userId = (int)($stfUser['id'] ?? 0);
+    $userName = (string)($stfUser['full_name'] ?? $stfUser['username'] ?? 'Staff');
+    $userRole = strtolower((string)($stfUser['effective_role'] ?? $stfUser['role'] ?? ''));
 
     $checklist = $inputData['checklist'] ?? $_POST['checklist'] ?? [];
     $notes = trim((string)($inputData['qc_notes'] ?? $_POST['qc_notes'] ?? ''));
@@ -5636,6 +5546,53 @@ if ($action === 'washer_step' || $action === 'washer_handover_tech') {
     exit;
 }
 
+// Supervisor fallback uses the same persisted washer state machine. The
+// cashier/manager is the actor in the audit; a manager PIN only authorizes it.
+if ($action === 'supervisor_washer_step' || $action === 'supervisor_washer_handover_tech') {
+    $actor = BayManager::getRealStaffUser($pdo, (int)($sessionUser['id'] ?? 0));
+    $allowedRoles = ['cashier', 'manager', 'owner'];
+    if (!$actor || !in_array(strtolower((string)($actor['effective_role'] ?? '')), $allowedRoles, true)) {
+        http_response_code(403);
+        echo json_encode(['success' => false, 'error' => 'SUPERVISOR_ROLE_REQUIRED', 'message' => 'Only a cashier or manager may request a supervisor wash action.']);
+        exit;
+    }
+
+    $managerUsername = trim((string)($inputData['manager_username'] ?? ''));
+    $managerPin = (string)($inputData['manager_pin'] ?? '');
+    if ($managerUsername === '' || strlen($managerPin) !== 6) {
+        http_response_code(422);
+        echo json_encode(['success' => false, 'error' => 'MANAGER_PIN_REQUIRED', 'message' => 'A valid manager username and 6-digit PIN are required.']);
+        exit;
+    }
+    try {
+        CashierControl::verifyManagerPin($managerUsername, $managerPin, $authDeviceId);
+    } catch (Throwable $e) {
+        http_response_code(403);
+        echo json_encode(['success' => false, 'error' => 'MANAGER_PIN_INVALID', 'message' => $e->getMessage()]);
+        exit;
+    }
+
+    $bayId = (int)($inputData['bay_id'] ?? 0);
+    $orderId = (int)($inputData['order_id'] ?? 0);
+    if ($bayId <= 0 || $orderId <= 0) {
+        http_response_code(422);
+        echo json_encode(['success' => false, 'error' => 'INVALID_WASH_JOB', 'message' => 'A valid bay and order are required.']);
+        exit;
+    }
+    $actorId = (int)$actor['id'];
+    $actorName = (string)($actor['full_name'] ?? $actor['username'] ?? 'Staff');
+    $actorRole = strtolower((string)$actor['effective_role']);
+    $authNote = 'Manager PIN authorized by ' . $managerUsername . '.';
+    if ($action === 'supervisor_washer_step') {
+        $result = BayManager::updateWasherStep($pdo, $bayId, $orderId, (string)($inputData['operation'] ?? ''), $actorId, $actorName, $actorRole, $authNote);
+    } else {
+        $result = BayManager::handoverWasherJobToTech($pdo, $bayId, $orderId, $actorId, $actorName, $actorRole, $authNote);
+    }
+    if (empty($result['success'])) http_response_code(409);
+    echo json_encode($result);
+    exit;
+}
+
 // ========================================================
 // 32. ACTION: get_technical_jobs
 // ========================================================
@@ -5730,7 +5687,20 @@ if ($action === 'get_technical_jobs') {
             ORDER BY sequence ASC, id ASC
         ");
         $tStmt->execute([$jId]);
-        $tasks = $tStmt->fetchAll(PDO::FETCH_ASSOC);
+        $rawTasks = $tStmt->fetchAll(PDO::FETCH_ASSOC);
+        $tasks = [];
+        $inspectionTaskAdded = false;
+        foreach ($rawTasks as $task) {
+            $isInspectionLabel = preg_match('/inspection|safety check/i', (string)($task['title'] ?? '')) === 1;
+            if ($isInspectionLabel && ($task['task_type'] ?? '') !== 'inspection') {
+                continue;
+            }
+            if (($task['task_type'] ?? '') === 'inspection') {
+                if ($inspectionTaskAdded) continue;
+                $inspectionTaskAdded = true;
+            }
+            $tasks[] = $task;
+        }
 
         // Checklist
         $cStmt = $pdo->prepare("SELECT * FROM inspection_checklists WHERE order_id = ? ORDER BY id ASC");
@@ -5772,12 +5742,53 @@ if ($action === 'get_technical_jobs') {
     }
 
     // Active products for parts request modal
-    $prodStmt = $pdo->query("SELECT id, name_en, name_km, category, unit, price_usd, stock_qty FROM products WHERE is_active = 1 AND category IN ('spare_part', 'engine_oil', 'oil_filter', 'parts') ORDER BY name_en ASC");
+    $prodStmt = $pdo->query("SELECT id, name_en, name_km, category, unit, price_usd, stock_qty, COALESCE(min_stock_alert, 5) AS min_stock_alert FROM products WHERE is_active = 1 AND category IN ('spare_part', 'engine_oil', 'oil_filter', 'parts') ORDER BY name_en ASC");
     $availParts = $prodStmt->fetchAll(PDO::FETCH_ASSOC);
     $oilStmt = $pdo->query("SELECT id, name_en, name_km, category, unit, price_usd, stock_qty FROM products WHERE is_active = 1 AND LOWER(category) = 'engine_oil' ORDER BY name_en ASC");
     $availableEngineOils = $oilStmt->fetchAll(PDO::FETCH_ASSOC);
     foreach ($activeJobDetails as &$activeJob) {
         $orderId = (int)($activeJob['order']['id'] ?? 0);
+        $vehicleType = strtolower((string)($activeJob['order']['vehicle_type'] ?? ''));
+        $partVehicleType = str_contains($vehicleType, 'motorbike') || str_contains($vehicleType, 'motorcycle') || str_contains($vehicleType, 'scooter')
+            ? 'motorbike'
+            : 'car';
+        $recommendedPartsStmt = $pdo->prepare("SELECT spr.product_id, p.name_en, p.name_km, p.category, p.unit, p.price_usd, p.stock_qty, COALESCE(p.min_stock_alert, 5) AS min_stock_alert,
+                spr.usual_qty * COALESCE(NULLIF(oi.qty, 0), 1) AS usual_qty,
+                oi.service_id, COALESCE(NULLIF(oi.service_name, ''), s.name_en) AS service_name
+            FROM service_part_requirements spr
+            JOIN products p ON p.id = spr.product_id AND p.is_active = 1
+            JOIN order_items oi ON oi.service_id = spr.service_id AND oi.order_id = ? AND oi.item_type IN ('service', 'repair')
+            LEFT JOIN services s ON s.id = oi.service_id
+            WHERE spr.vehicle_type = ?
+            ORDER BY p.name_en ASC, oi.id ASC");
+        $recommendedPartsStmt->execute([$orderId, $partVehicleType]);
+        $recommendedPartMap = [];
+        foreach ($recommendedPartsStmt->fetchAll(PDO::FETCH_ASSOC) as $partRow) {
+            $productId = (int)$partRow['product_id'];
+            if (!isset($recommendedPartMap[$productId])) {
+                $recommendedPartMap[$productId] = $partRow;
+                $recommendedPartMap[$productId]['usual_qty'] = 0;
+                $recommendedPartMap[$productId]['service_names'] = [];
+                $recommendedPartMap[$productId]['service_usages'] = [];
+            }
+            $serviceName = trim((string)($partRow['service_name'] ?? ''));
+            $serviceQty = max(1, (int)($partRow['usual_qty'] ?? 1));
+            $recommendedPartMap[$productId]['usual_qty'] += $serviceQty;
+            if ($serviceName !== '' && !in_array($serviceName, $recommendedPartMap[$productId]['service_names'], true)) {
+                $recommendedPartMap[$productId]['service_names'][] = $serviceName;
+            }
+            $recommendedPartMap[$productId]['service_usages'][] = [
+                'service_id' => (int)($partRow['service_id'] ?? 0),
+                'service_name' => $serviceName,
+                'usual_qty' => $serviceQty,
+            ];
+        }
+        foreach ($recommendedPartMap as &$recommendedPart) {
+            $recommendedPart['service_names'] = implode(', ', $recommendedPart['service_names']);
+        }
+        unset($recommendedPart);
+        $activeJob['recommended_parts'] = array_values($recommendedPartMap);
+        $activeJob['part_vehicle_type'] = $partVehicleType;
         try {
             $specStmt = $pdo->prepare("SELECT vs.oil_capacity_liters FROM orders o JOIN vehicles v ON v.id = o.vehicle_id JOIN vehicle_specs vs ON LOWER(v.make_model) LIKE CONCAT('%', LOWER(vs.model), '%') AND vs.is_active = 1 WHERE o.id = ? ORDER BY CHAR_LENGTH(vs.model) DESC LIMIT 1");
             $specStmt->execute([$orderId]);
@@ -6107,7 +6118,7 @@ if ($action === 'finish_tech_job') {
     }
 
     try {
-        $res = TechnicalManager::finishJobOrder($pdo, $orderId, $stfUser['id'], $stfUser['full_name'], 'technical', $tookLonger);
+        $res = TechnicalManager::finishJobOrder($pdo, $orderId, $stfUser['id'], $stfUser['full_name'], $stfUser['effective_role'], $tookLonger);
         echo json_encode($res);
     } catch (Throwable $e) {
         http_response_code(400);

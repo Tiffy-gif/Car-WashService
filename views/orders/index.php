@@ -280,9 +280,8 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST' && !isset($csrfError)) {
         } else {
             $newStatus = $_POST['new_status'] ?? '';
             if ($newStatus === 'finished') {
-                $fRes = BayManager::finishCar($pdo, $orderId, (int)Auth::getUserId(), Auth::getFullName() ?? 'Staff', Auth::getRole() ?? 'cashier');
-                $message = $fRes['message'] ?? 'Order marked as Finished and bay freed.';
-                $messageType = !empty($fRes['success']) ? 'success' : 'danger';
+                $message = 'Wash orders can only be completed through the Washer Command Center step-by-step workflow and QC.';
+                $messageType = 'danger';
             } elseif (in_array($newStatus, ['waiting', 'washing', 'paid', 'cancelled'], true)) {
                 $extraSql = "";
                 if ($newStatus === 'washing') {
@@ -966,16 +965,6 @@ include dirname(__DIR__) . '/layouts/header.php';
                                             <input type="hidden" name="new_status" value="washing">
                                             <button type="submit" class="btn btn-primary btn-sm" title="Start Washing">
                                                 <i class="fa-solid fa-soap mr-1"></i> Wash
-                                            </button>
-                                        </form>
-                                    <?php elseif ($ord['status'] === 'washing'): ?>
-                                        <form action="" method="POST" style="display: inline;">
-                                            <?= csrf_field() ?>
-                                            <input type="hidden" name="action" value="change_status">
-                                            <input type="hidden" name="order_id" value="<?= $ord['id'] ?>">
-                                            <input type="hidden" name="new_status" value="finished">
-                                            <button type="submit" class="btn btn-sm" style="background: var(--success); color: #fff; border-color: var(--success);" title="Finish Washing">
-                                                <i class="fa-solid fa-check mr-1"></i> Done
                                             </button>
                                         </form>
                                     <?php endif; ?>

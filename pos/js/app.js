@@ -2135,7 +2135,7 @@ class PosApp {
                     const isKm = (typeof I18nManager !== 'undefined' && I18nManager.getLang() === 'km');
                     const title = isKm ? 'ការអនុញ្ញាតការកំណត់ (Settings Authorization)' : 'Settings Authorization';
                     const subtitle = isKm 
-                        ? 'សូមបញ្ចូលឈ្មោះ និងលេខកូដសម្ងាត់ PIN របស់អ្នកគ្រប់គ្រង (Owner / Manager / Admin) ដើម្បីចូលទៅកាន់ការកំណត់' 
+                        ? 'សូមបញ្ចូលឈ្មោះ និងលេខកូដសម្ងាត់ PIN របស់អ្នកគ្រប់គ្រង (Owner / Manager / Admin) ដើម្បីចូលទៅកាន់ការកំណត់'
                         : 'Enter Owner, Manager, or Admin username and 6-digit PIN to access Settings.';
 
                     this.requestManagerPin(
@@ -2614,26 +2614,6 @@ class PosApp {
             btnMarkAllRead.addEventListener('click', (e) => {
                 e.stopPropagation();
                 this.handleMarkAllNotifsRead();
-            });
-        }
-
-        // Washer Finish / Handshake Modal (Requirement 2 & 3)
-        const btnCloseWasherFinish = document.getElementById('btnCloseWasherFinishModal');
-        if (btnCloseWasherFinish) {
-            btnCloseWasherFinish.addEventListener('click', () => {
-                document.getElementById('modalWasherFinish')?.classList.remove('open');
-            });
-        }
-        const btnFinishOnTime = document.getElementById('btnFinishOnTime');
-        if (btnFinishOnTime) {
-            btnFinishOnTime.addEventListener('click', () => {
-                this.handleConfirmFinish(0);
-            });
-        }
-        const btnFinishTookLonger = document.getElementById('btnFinishTookLonger');
-        if (btnFinishTookLonger) {
-            btnFinishTookLonger.addEventListener('click', () => {
-                this.handleConfirmFinish(1);
             });
         }
 
@@ -8367,7 +8347,7 @@ class PosApp {
         if (!phone) {
             const isKm = (I18nManager.getLang() === 'km');
             alert(isKm 
-                ? 'សូមបញ្ចូលលេខទូរស័ព្ទដើម្បីចុះឈ្មោះអតិថិជន។ (Phone number is required)' 
+                ? 'សូមបញ្ចូលលេខទូរស័ព្ទដើម្បីចុះឈ្មោះអតិថិជន។ (Phone number is required)'
                 : 'Phone number is required to register a customer profile. (សូមបញ្ចូលលេខទូរស័ព្ទដើម្បីចុះឈ្មោះអតិថិជន។)');
             document.getElementById('newCustPhone')?.focus();
             return;
@@ -10072,8 +10052,10 @@ class PosApp {
                 const custName = currentCar.customer_name || bay.customer_name || 'Registered Customer';
                 const service = bay.service_names ? this.stripHtml(bay.service_names) : 'Car Wash';
                 const duration = bay.in_bay_minutes ?? 0;
-                const finishRole = isOil ? 'technical' : 'cashier';
-                const finishLabel = isOil ? 'Finish Service' : (I18nManager.t('completeWashQc') || 'Complete Wash & QC');
+                const washStep = Number(currentCar.wash_step ?? bay.wash_step ?? 0);
+                const washStages = ['Pre-rinse', 'Foam', 'Scrub', 'Dry & Shine', 'QC'];
+                const nextWashLabel = washStep >= 5 ? 'Handover to Tech' : `Complete ${washStages[washStep] || 'Pre-rinse'}`;
+                const supervisorWashAction = washStep >= 5 ? 'handover' : 'advance';
                 cardContentHtml = `
                     <div class="bay-occupied-info">
                         <div class="bay-plate-timer-row">
@@ -10091,10 +10073,11 @@ class PosApp {
                             <span><i class="fa-regular fa-user"></i> ${this.escapeHtml(custName)}</span>
                             <span class="bay-ord-badge">${this.escapeHtml(orderNumber)}</span>
                         </div>
+                        ${isOil ? '<div class="bay-drop-zone-hint">Technician completes this service from the Mechanic Workstation.</div>' : `
                         <button type="button" class="btn-complete-green cashier-bay-complete" ${!this.isOnline ? 'disabled title="Offline"' : ''}
-                            onclick="PosApp.openWasherFinishPrompt(${bay.id}, ${orderId}, '${this.escapeHtml(plate)}', '${this.escapeHtml(bay.bay_name)}', 0, '${finishRole}')">
-                            <i class="fa-solid fa-circle-check"></i> ${finishLabel}
-                        </button>
+                            onclick="PosApp.handleSupervisorWasherAction('${supervisorWashAction}', ${bay.id}, ${orderId}, 'advance', event.currentTarget)">
+                            <i class="fa-solid ${washStep >= 5 ? 'fa-share' : 'fa-circle-check'}"></i> ${nextWashLabel} (Manager PIN)
+                        </button>`}
                     </div>
                 `;
             }
@@ -10344,6 +10327,36 @@ class PosApp {
         }
     }
 
+    static async handleSupervisorWasherAction(action, bayId, orderId, operation = 'advance', triggerButton = null) {
+        const role = String(this.currentUser?.role || '').toLowerCase();
+        if (!['cashier', 'manager', 'owner'].includes(role)) return;
+        const key = `supervisor:${bayId}:${orderId}`;
+        const title = action === 'handover' ? 'Authorize Tech Handover' : 'Authorize Wash Step';
+        const description = action === 'handover'
+            ? 'Enter a manager username and 6-digit PIN to hand this QC-passed vehicle to Tech.'
+            : 'Enter a manager username and 6-digit PIN to advance this wash by one step.';
+        this.requestManagerPin(title, description, async (authorization) => {
+            if (this.washerStepInFlight.has(key)) return;
+            this.washerStepInFlight.add(key);
+            if (triggerButton) triggerButton.disabled = true;
+            try {
+                const result = action === 'handover'
+                    ? await PosApi.supervisorWasherHandover(bayId, orderId, authorization)
+                    : await PosApi.supervisorWasherStep(bayId, orderId, operation, authorization);
+                if (!result?.success) throw new Error(result?.message || result?.error || 'Wash action failed.');
+                this.showToastNotice(result.ready_for_pickup ? 'QC passed. Vehicle is ready for pickup.' : (result.message || 'Wash workflow updated.'), 'success');
+                await this.fetchBaysAndQueue(true);
+                await this.renderCashierBays();
+                if (document.getElementById('queueGrid')) await this.renderJobQueue();
+            } catch (error) {
+                this.showAppAlert(error.data?.message || error.message || 'Could not update wash workflow.');
+            } finally {
+                this.washerStepInFlight.delete(key);
+                if (triggerButton?.isConnected) triggerButton.disabled = false;
+            }
+        }, 'supervisor_wash');
+    }
+
     static async handleWasherHandoverToTech(bayId, orderId, triggerButton = null) {
         if (String(this.currentUser?.role || '').toLowerCase() !== 'washer') return;
         if (!window.confirm('Handover this vehicle to the technical bay?')) return;
@@ -10581,92 +10594,6 @@ class PosApp {
         if (typeof this.renderWasherScreen === 'function') {
             await this.renderWasherScreen();
         }
-    }
-
-    static openWasherFinishPrompt(bayId, orderId, plate, bayName, isMixed = 0, role = 'washer') {
-        const modal = document.getElementById('modalWasherFinish');
-        if (!modal) return;
-        const bId = parseInt(bayId || 0, 10);
-        const oId = parseInt(orderId || 0, 10);
-        const elBay = document.getElementById('finishPromptBayId');
-        if (elBay) elBay.value = bId;
-        const elOrder = document.getElementById('finishPromptOrderId');
-        if (elOrder) elOrder.value = oId;
-        const targetId = oId > 0 ? oId : bId;
-        const elTarget = document.getElementById('finishPromptTargetId');
-        if (elTarget) elTarget.value = targetId;
-        document.getElementById('finishPromptIsMixed').value = isMixed ? '1' : '0';
-        document.getElementById('finishPromptRole').value = role;
-        document.getElementById('finishPromptVehicle').textContent = `Vehicle: ${plate}`;
-        document.getElementById('finishPromptTitle').textContent = isMixed ? 'Send to Tech (Mixed Order)' : (role === 'technical' ? 'Finish Technical Job' : 'Complete Wash');
-        modal.classList.add('open');
-    }
-
-    static async handleConfirmFinish(tookLonger = 0) {
-        const modal = document.getElementById('modalWasherFinish');
-        const bayId = parseInt(document.getElementById('finishPromptBayId')?.value || 0, 10);
-        const orderId = parseInt(document.getElementById('finishPromptOrderId')?.value || 0, 10);
-        const targetId = parseInt(document.getElementById('finishPromptTargetId')?.value || 0, 10);
-        const effectiveOrderId = orderId > 0 ? orderId : targetId;
-        const isMixed = document.getElementById('finishPromptIsMixed')?.value === '1';
-        const role = document.getElementById('finishPromptRole')?.value || 'washer';
-
-        if (modal) modal.classList.remove('open');
-        if (effectiveOrderId <= 0 && bayId <= 0) return;
-        const completionKey = effectiveOrderId > 0 ? effectiveOrderId : `bay-${bayId}`;
-        if (this.finishingBayOrders.has(completionKey)) return;
-        this.finishingBayOrders.add(completionKey);
-
-        try {
-            let res;
-            if (role === 'technical') {
-                res = await PosApi.finishTechJob(effectiveOrderId, tookLonger);
-                if (res && res.success) {
-                    this.showToastNotice('Technical Job completed! Vehicle is ready for cashier checkout.', 'success');
-                    this.playChimeSound();
-                    await this.fetchBaysAndQueue(true);
-                    await this.renderMechanicScreen();
-                    if (document.getElementById('queueGrid')) {
-                        await this.renderJobQueue();
-                    }
-                } else {
-                    if (res?.error === 'ORDER_ALREADY_COMPLETED' || (typeof res?.message === 'string' && res.message.includes('already completed'))) {
-                        this.showToastNotice('This technical job is already completed!', 'info');
-                        await this.fetchBaysAndQueue(true);
-                        await this.renderMechanicScreen();
-                    } else {
-                        this.showAppAlert(res?.message || res?.error || 'Failed to complete technical job');
-                    }
-                }
-            } else {
-                res = await PosApi.finishWasherCar(bayId > 0 ? bayId : null, effectiveOrderId, tookLonger);
-                if (res && res.success) {
-                    if (res.is_handshake) {
-                        this.showToastNotice(`Wash completed. Car ${res.plate_number || ''} sent to Technical screen! Wash Bay is now Free.`, 'info');
-                    } else if (res.order_status === 'waiting' && res.next_task) {
-                        this.showToastNotice(`Wash and QC completed. Car ${res.plate_number || ''} is queued for ${res.next_task}.`, 'info');
-                    } else {
-                        this.showToastNotice(`Wash and QC completed for car ${res.plate_number || ''}. Ready for pickup.`, 'success');
-                    }
-                    this.playChimeSound();
-                    await this.fetchBaysAndQueue(true);
-                    await this.renderWasherScreen();
-                    if (document.getElementById('queueGrid')) {
-                        await this.renderJobQueue();
-                    }
-                } else {
-                    this.showAppAlert(res?.message || res?.error || 'Failed to finish wash');
-                }
-            }
-        } catch (e) {
-            this.showAppAlert(e.data?.message || e.message || 'Error completing job');
-        } finally {
-            this.finishingBayOrders.delete(completionKey);
-        }
-    }
-
-    static async handleWasherFinishBay(bayId, orderId, plate, bayName) {
-        this.openWasherFinishPrompt(bayId, orderId, plate, bayName, 0, 'washer');
     }
 
     static async openChooseBayModal(orderId, plateNumber) {
@@ -11351,10 +11278,13 @@ class PosApp {
 
             let nextActionBtn = '';
             if (isInBay && !isMechanicalWorking) {
-                const bName = assignedBay?.bay_name || (assignedBayId ? ('Bay ' + assignedBayId) : 'Wash Bay');
+                const washStep = Number(assignedBay?.current_car?.wash_step ?? assignedBay?.wash_step ?? 0);
+                const isHandover = washStep >= 5;
+                const washLabels = ['Pre-rinse', 'Foam', 'Scrub', 'Dry & Shine', 'QC'];
+                const buttonLabel = isHandover ? 'Handover to Tech' : (washStep === 4 ? 'QC Passed' : `Start ${washLabels[washStep] || 'Pre-rinse'}`);
                 nextActionBtn = `
-                    <button type="button" class="btn btn-outline btn-sm" style="border-color: #bbf7d0; color: #166534; font-weight: 700; background: #ffffff;" data-action="finish-bay-prompt" data-bay-id="${assignedBayId || ''}" data-order-id="${ord.id || 0}" data-order-number="${this.escapeHtml(ord.order_number)}" data-plate="${this.escapeHtml(ord.plate_number)}" data-role="cashier" data-bay-name="${this.escapeHtml(bName)}">
-                        <i class="fa-solid fa-circle-check"></i> ${I18nManager.t('completeWashQc') || 'Complete Wash & QC'}
+                    <button type="button" class="btn btn-outline btn-sm" style="border-color: #bbf7d0; color: #166534; font-weight: 700; background: #ffffff;" data-action="supervisor-wash-step" data-supervisor-action="${isHandover ? 'handover' : 'advance'}" data-bay-id="${assignedBayId || ''}" data-order-id="${ord.id || 0}" data-order-number="${this.escapeHtml(ord.order_number)}" data-plate="${this.escapeHtml(ord.plate_number)}">
+                        <i class="fa-solid ${isHandover ? 'fa-share' : 'fa-circle-check'}"></i> ${buttonLabel} (Manager PIN)
                     </button>
                 `;
             } else if (isAtFinishingPad) {
@@ -11364,18 +11294,9 @@ class PosApp {
                     </button>
                 `;
             } else if (isInBay && isMechanicalWorking) {
-                nextActionBtn = `
-                    <button type="button" class="btn btn-outline btn-sm" style="border-color: #cbd5e1; color: #334155; font-weight: 700;" data-action="finish-bay-prompt" data-bay-id="${assignedBayId}" data-order-id="${ord.id || 0}" data-plate="${this.escapeHtml(ord.plate_number)}" data-role="technical" data-bay-name="${this.escapeHtml(assignedBay?.bay_name || 'Oil Change Bay')}">
-                        <i class="fa-solid fa-check"></i> ${I18nManager.t('finishService') || 'Finish Service'}
-                    </button>
-                `;
+                nextActionBtn = '<span class="queue-action-note">Technician completes this job from the Mechanic Workstation.</span>';
             } else if (status === 'washing') {
-                const bName = assignedBay?.bay_name || (assignedBayId ? ('Bay ' + assignedBayId) : 'Wash Bay');
-                nextActionBtn = `
-                    <button type="button" class="btn btn-outline btn-sm" style="border-color: #bbf7d0; color: #166534; font-weight: 700; background: #ffffff;" data-action="finish-bay-prompt" data-bay-id="${assignedBayId || ''}" data-order-id="${ord.id || 0}" data-order-number="${this.escapeHtml(ord.order_number)}" data-plate="${this.escapeHtml(ord.plate_number)}" data-role="cashier" data-bay-name="${this.escapeHtml(bName)}">
-                        <i class="fa-solid fa-circle-check"></i> ${I18nManager.t('completeWashQc') || 'Complete Wash & QC'}
-                    </button>
-                `;
+                nextActionBtn = '<span class="queue-action-note">Wash progress is managed from the assigned bay.</span>';
             } else if (status === 'waiting') {
                 if (!ord.arrived_at && !qItem) {
                     // Requirement 1: Customer arrived button
@@ -11392,8 +11313,6 @@ class PosApp {
                         </button>
                     `;
                 }
-            } else if (status === 'washing') {
-                nextActionBtn = `<button type="button" class="btn btn-outline btn-sm" style="border-color: #bbf7d0; color: #166534; font-weight: 700; background: #ffffff;" data-action="finish-job" data-order-number="${this.escapeHtml(ord.order_number)}"><i class="fa-solid fa-check"></i> ${I18nManager.t('finishWash') || 'Finish'}</button>`;
             } else if (status === 'finished') {
                 nextActionBtn = isPaidStatus
                     ? `
@@ -11640,24 +11559,12 @@ class PosApp {
                 this.openChooseBayModal(oId, plate);
             } else if (action === 'start-job') {
                 this.updateJobStatus(num, 'washing');
-            } else if (action === 'finish-bay-prompt') {
-                const bId = parseInt(btn.getAttribute('data-bay-id') || 0, 10);
-                const oId = parseInt(btn.getAttribute('data-order-id') || (ord?.id || 0), 10);
-                const plate = btn.getAttribute('data-plate') || ord?.plate_number || '';
-                const bName = btn.getAttribute('data-bay-name') || 'Bay';
-                const role = btn.getAttribute('data-role') || 'washer';
-                this.openWasherFinishPrompt(bId, oId, plate, bName, 0, role);
-            } else if (action === 'finish-job') {
-                const bId = parseInt(btn.getAttribute('data-bay-id') || (ord?.bay_id || 0), 10);
-                const oId = parseInt(btn.getAttribute('data-order-id') || (ord?.id || 0), 10);
-                const plate = btn.getAttribute('data-plate') || ord?.plate_number || '';
-                const bName = btn.getAttribute('data-bay-name') || 'Bay';
-                const role = btn.getAttribute('data-role') || 'washer';
-                if (bId > 0) {
-                    this.openWasherFinishPrompt(bId, oId, plate, bName, 0, role);
-                } else {
-                    this.updateJobStatus(num, 'finished');
-                }
+            } else if (action === 'supervisor-wash-step') {
+                const bayId = parseInt(btn.dataset.bayId || '0', 10);
+                const orderId = parseInt(btn.dataset.orderId || String(ord?.id || 0), 10);
+                this.handleSupervisorWasherAction(
+                    btn.dataset.supervisorAction || 'advance', bayId, orderId, 'advance', btn
+                );
             } else if (action === 'complete-pickup') {
                 const plate = btn.getAttribute('data-plate') || ord?.plate_number || '';
                 this.handleCompletePickup(num, plate);
@@ -13312,7 +13219,9 @@ class PosApp {
                     } else {
                         // Vehicle on Hoist
                         const ord = primaryJob.order;
-                        const tasks = primaryJob.tasks || [];
+                        const tasks = (primaryJob.tasks || []).filter(task =>
+                            String(task.status || '').toLowerCase() !== 'cancelled'
+                        );
                         const checklists = primaryJob.checklists || [];
                         const engineOilProducts = this.currentTechData?.available_engine_oils || [];
                         const defaultOilProduct = engineOilProducts.find(product => Number(product.stock_qty) > 0) || engineOilProducts[0];
@@ -13501,7 +13410,7 @@ class PosApp {
                             const pullBtnTxt = isKm ? 'ទាញឡើងលើស្ទូចបន្ទប់ទី ៤' : 'PULL ONTO BAY 4 LIFT';
                             const isHandover = (car.tech_task_status === 'ready_for_tech' || car.is_waiting_wash_handover);
                             const readyTxt = isHandover 
-                                ? (isKm ? 'លាងរួចរាល់ • ត្រៀម' : 'Wash Finished &bull; Ready') 
+                                ? (isKm ? 'លាងរួចរាល់ • ត្រៀម' : 'Wash Finished &bull; Ready')
                                 : (isKm ? 'មកដល់ថ្មី • ត្រៀម' : 'New Arrival &bull; Ready');
                             const readyIcon = isHandover ? 'fa-water' : 'fa-car-side';
 
@@ -13856,21 +13765,100 @@ class PosApp {
         if (!modal) return;
 
         document.getElementById('partsReqOrderId').value = orderId;
+        const job = this.currentTechData?.active_jobs?.find(item => Number(item.order?.id) === Number(orderId));
+        const jobTasks = (job?.tasks || []).filter(task => !['completed', 'cancelled'].includes(String(task.status || '').toLowerCase()));
+        const currentTask = jobTasks.find(task => String(task.status || '').toLowerCase() === 'in_progress') || jobTasks[0] || null;
+        document.getElementById('partsReqTaskId').value = currentTask?.id || '';
         document.getElementById('partsReqPlate').textContent = plate;
-        document.getElementById('partsReqQty').value = '1';
         document.getElementById('partsReqNotes').value = '';
 
         const select = document.getElementById('partsReqProductSelect');
         if (select) {
             const prods = this.currentTechData?.available_parts || [];
-            let optHtml = '<option value="">-- Choose Spare Part / Oil --</option>';
-            prods.forEach(p => {
-                optHtml += `<option value="${p.id}">${this.escapeHtml(p.name_en)} ($${parseFloat(p.price_usd).toFixed(2)}) - Stock: ${p.stock_qty}</option>`;
+            const recommended = [...(job?.recommended_parts || [])];
+            const normalizeServiceName = value => String(value || '').toLowerCase().replace(/\([^)]*\)/g, ' ').replace(/[^a-z0-9]+/g, ' ').trim();
+            const taskTitle = normalizeServiceName(currentTask?.title || '');
+            const jobNames = [currentTask?.title, job?.order?.service_names, job?.order?.service_name]
+                .filter(Boolean)
+                .flatMap(value => String(value).split(','))
+                .map(value => ({ raw: value.trim(), normalized: normalizeServiceName(value) }))
+                .filter(value => value.normalized);
+            // Some catalog jobs (for example an oil product sold directly on the order)
+            // do not have a service-to-part mapping. If the active task names a stocked
+            // part directly, include that exact catalog item in the recommended group.
+            const taskNamedParts = prods.filter(part => {
+                const partName = normalizeServiceName(part.name_en || '');
+                if (!partName || !jobNames.length) return false;
+                const isEngineOilTask = String(currentTask?.task_type || '').toLowerCase() === 'oil_change'
+                    || /\b(oil change|engine oil)\b/.test(taskTitle);
+                if (isEngineOilTask && String(part.category || '').toLowerCase() !== 'engine_oil') return false;
+                return jobNames.some(name => name.normalized === partName
+                    || name.normalized.includes(partName)
+                    || (partName.length >= 12 && partName.includes(name.normalized)));
             });
+            taskNamedParts.forEach(part => {
+                if (recommended.some(item => String(item.product_id) === String(part.id))) return;
+                const matchedName = jobNames.find(name => {
+                    const partName = normalizeServiceName(part.name_en || '');
+                    return name.normalized === partName || name.normalized.includes(partName)
+                        || (partName.length >= 12 && partName.includes(name.normalized));
+                });
+                recommended.push({
+                    ...part,
+                    product_id: part.id,
+                    usual_qty: 1,
+                    service_usages: [{ service_name: matchedName?.raw || currentTask?.title || '', usual_qty: 1 }]
+                });
+            });
+            const getTaskUsualQty = part => (part.service_usages || [])
+                .filter(usage => {
+                    const name = normalizeServiceName(usage.service_name);
+                    return taskTitle && name && (name.includes(taskTitle) || taskTitle.includes(name));
+                })
+                .reduce((sum, usage) => sum + Number(usage.usual_qty || 0), 0);
+            const taskMatchesRecommendation = part => {
+                const names = (part.service_usages || []).map(usage => normalizeServiceName(usage.service_name)).filter(Boolean);
+                if (jobNames.some(jobName => names.some(name => name === jobName.normalized || name.includes(jobName.normalized) || jobName.normalized.includes(name)))) return true;
+                if (currentTask?.task_type === 'oil_change') return String(part.category || '').toLowerCase() === 'engine_oil';
+                return false;
+            };
+            const rankedRecommended = [...recommended].sort((a, b) => Number(taskMatchesRecommendation(b)) - Number(taskMatchesRecommendation(a)));
+            const recommendedIds = new Set(rankedRecommended.map(part => String(part.product_id)));
+            const stockText = (part, usualQty = 0) => {
+                const stock = Number(part.stock_qty || 0);
+                const lowStockLimit = Math.max(0, Number(part.min_stock_alert || 0));
+                const unit = part.unit ? ` ${this.escapeHtml(part.unit)}` : '';
+                const warning = stock <= 0 ? ` \u00b7 \u26a0 Out of stock` : ((stock <= lowStockLimit || (usualQty > 0 && stock < usualQty)) ? ` \u00b7 \u26a0 Low stock` : '');
+                return `Stock ${stock}${unit}${warning}`;
+            };
+            const optionHtml = (part, isRecommended) => {
+                const taskQty = isRecommended ? getTaskUsualQty(part) : 0;
+                const usualQty = isRecommended ? Math.max(1, Number(taskQty || part.usual_qty || 1)) : 0;
+                const productId = isRecommended ? part.product_id : part.id;
+                const lowText = stockText(part, usualQty);
+                return `<option value="${Number(productId)}" ${isRecommended ? `data-usual-qty="${usualQty}"` : ''}>${this.escapeHtml(part.name_en || '')} \u00b7 ${lowText}</option>`;
+            };
+            let optHtml = '<option value="">-- Choose Spare Part / Oil --</option>';
+            if (rankedRecommended.length) {
+                optHtml += `<optgroup label="Parts for this job">${rankedRecommended.map(part => optionHtml(part, true)).join('')}</optgroup>`;
+            }
+            const otherParts = prods.filter(part => !recommendedIds.has(String(part.id)));
+            optHtml += `<optgroup label="Other parts">${otherParts.map(part => optionHtml(part, false)).join('')}</optgroup>`;
             select.innerHTML = optHtml;
+            const preferredPart = rankedRecommended.find(taskMatchesRecommendation) || null;
+            select.value = preferredPart ? String(preferredPart.product_id) : '';
+            select.onchange = () => this.updatePartsRequestQuantityFromSelection();
         }
-
+        this.updatePartsRequestQuantityFromSelection();
         modal.classList.add('open');
+    }
+
+    static updatePartsRequestQuantityFromSelection() {
+        const select = document.getElementById('partsReqProductSelect');
+        const qtyInput = document.getElementById('partsReqQty');
+        if (!qtyInput) return;
+        const selected = select?.selectedOptions?.[0];
+        qtyInput.value = selected?.dataset?.usualQty || '1';
     }
 
     static async handleSubmitRequestParts() {
@@ -13889,7 +13877,8 @@ class PosApp {
         }
 
         try {
-            const res = await PosApi.requestParts(orderId, productId, qty, notes);
+            const taskId = parseInt(document.getElementById('partsReqTaskId')?.value || 0, 10) || null;
+            const res = await PosApi.requestParts(orderId, productId, qty, notes, taskId);
             if (res && res.success) {
                 document.getElementById('modalRequestParts')?.classList.remove('open');
                 this.showToastNotice(`Requested ${qty}x ${res.product_name}. Status: Waiting for Parts`, 'info');
@@ -13910,10 +13899,13 @@ class PosApp {
             await this.renderMechanicScreen();
             return;
         }
-        const pendingTasks = (jobData?.tasks || []).filter(task => task.status !== 'completed');
+        const pendingTasks = (jobData?.tasks || []).filter(task =>
+            !['completed', 'cancelled'].includes(String(task.status || '').toLowerCase())
+            && ['oil_change', 'repair', 'inspection'].includes(String(task.task_type || '').toLowerCase())
+        );
         if (pendingTasks.length) {
             const taskNames = pendingTasks.map(task => task.title || 'Technical task');
-            this.showAppAlert(`Finish the remaining task(s) before closing this job: ${taskNames.join(', ')}.`);
+            this.showAppAlert(`Complete the remaining ordered task(s) before closing this job: ${taskNames.join(', ')}. Tap a waiting task once to start it, then tap its highlighted tile to finish it.`);
             document.querySelector('.btn-stage-tile.is-active, .btn-stage-tile.is-pending')
                 ?.scrollIntoView({ behavior: 'smooth', block: 'center' });
             return;
@@ -13922,7 +13914,25 @@ class PosApp {
         if (pendingParts.length && !confirm(
             `${pendingParts.length} parts request(s) are waiting for Stock Control approval. Finishing this job will leave them pending. Continue?`
         )) return;
-        this.openWasherFinishPrompt(0, orderId, plate, '', 0, 'technical');
+        try {
+            const result = await PosApi.finishTechJob(orderId, 0);
+            if (!result?.success) {
+                this.showAppAlert(result?.message || result?.error || 'Could not finish the technical job.');
+                return;
+            }
+            this.showToastNotice(
+                result.is_handshake
+                    ? 'Technical service finished. Vehicle has joined the Wash Queue.'
+                    : `Technical job for ${plate || 'vehicle'} is complete.`,
+                result.is_handshake ? 'info' : 'success'
+            );
+            this.playChimeSound();
+            await this.fetchBaysAndQueue(true);
+            await this.renderMechanicScreen();
+            if (document.getElementById('queueGrid')) await this.renderJobQueue();
+        } catch (error) {
+            this.showAppAlert(error?.data?.message || error?.message || 'Could not finish the technical job.');
+        }
     }
 
     // ========================================================
