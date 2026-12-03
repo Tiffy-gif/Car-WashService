@@ -50,12 +50,19 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST' && !isset($csrfError)) {
         $sortOrder = (int)($_POST['sort_order'] ?? 0);
         $isActive  = isset($_POST['is_active']) ? 1 : 0;
         $installServiceId = !empty($_POST['install_service_id']) ? (int)$_POST['install_service_id'] : null;
+        $workArea = trim($_POST['work_area'] ?? 'wash');
+        if (!in_array($workArea, ['wash', 'technician'], true)) {
+            $workArea = 'wash';
+        }
 
         if (!in_array($type, $categoryTypes, true)) {
             $type = 'product';
         }
         if ($type !== 'product') {
             $installServiceId = null;
+        }
+        if ($type !== 'service') {
+            $workArea = 'wash';
         }
 
         // Category type and code are stable identifiers once created. Changing
@@ -128,17 +135,17 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST' && !isset($csrfError)) {
                 if ($catId) {
                     $stmt = $pdo->prepare("
                         UPDATE categories SET 
-                            type = ?, code = ?, name_en = ?, name_km = ?, icon = ?, color = ?, sort_order = ?, is_active = ?, install_service_id = ?, updated_at = CURRENT_TIMESTAMP
+                            type = ?, work_area = ?, code = ?, name_en = ?, name_km = ?, icon = ?, color = ?, sort_order = ?, is_active = ?, install_service_id = ?, updated_at = CURRENT_TIMESTAMP
                         WHERE id = ?
                     ");
-                    $stmt->execute([$type, $code, $nameEn, $nameKm, $icon, $color, $sortOrder, $isActive, $installServiceId, $catId]);
+                    $stmt->execute([$type, $workArea, $code, $nameEn, $nameKm, $icon, $color, $sortOrder, $isActive, $installServiceId, $catId]);
                     $message = "Category '{$nameEn}' updated successfully!";
                 } else {
                     $stmt = $pdo->prepare("
-                        INSERT INTO categories (type, code, name_en, name_km, icon, color, sort_order, is_active, install_service_id, updated_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                        INSERT INTO categories (type, work_area, code, name_en, name_km, icon, color, sort_order, is_active, install_service_id, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
                     ");
-                    $stmt->execute([$type, $code, $nameEn, $nameKm, $icon, $color, $sortOrder, $isActive, $installServiceId]);
+                    $stmt->execute([$type, $workArea, $code, $nameEn, $nameKm, $icon, $color, $sortOrder, $isActive, $installServiceId]);
                     $message = "Category '{$nameEn}' created successfully!";
                 }
             }
@@ -255,6 +262,11 @@ foreach (['service' => 'services', 'product' => 'products', 'expense' => 'expens
 }
 
 $typeLabels = ['service' => 'Service', 'product' => 'Product', 'expense' => 'Expense'];
+$assignedCountLabels = [
+    'service' => ['col' => 'Assigned services', 'singular' => 'service', 'plural' => 'services'],
+    'product' => ['col' => 'Assigned products', 'singular' => 'product', 'plural' => 'products'],
+    'expense' => ['col' => 'Assigned expenses', 'singular' => 'expense', 'plural' => 'expenses'],
+][$typeFilter];
 $defaultCreateType = $typeFilter;
 $pageHeading = $typeFilter === 'product' ? 'Product Categories' : ($typeFilter === 'service' ? 'Service Categories' : 'Expense Categories');
 $pageDescription = $typeFilter === 'product'
@@ -308,7 +320,12 @@ include dirname(__DIR__) . '/layouts/header.php';
                 <tr>
                     <th>Category</th>
                     <th>Category slug</th>
-                    <th style="width:150px;">Assigned products</th>
+                    <?php if ($typeFilter === 'service'): ?>
+                        <th style="width:150px;">Work area</th>
+                    <?php elseif ($typeFilter === 'product'): ?>
+                        <th style="width:220px;">Technician Service</th>
+                    <?php endif; ?>
+                    <th style="width:150px;"><?= htmlspecialchars($assignedCountLabels['col']) ?></th>
                     <th>Created On</th>
                     <th style="width: 120px;">Status</th>
                     <th style="text-align: right; width: 150px;">Actions</th>
@@ -317,7 +334,7 @@ include dirname(__DIR__) . '/layouts/header.php';
             <tbody>
                 <?php if (empty($categories)): ?>
                     <tr>
-                        <td colspan="6" style="text-align: center; color: var(--text-muted); padding: 48px 20px;">
+                        <td colspan="<?= in_array($typeFilter, ['service', 'product'], true) ? 7 : 6 ?>" style="text-align: center; color: var(--text-muted); padding: 48px 20px;">
                             <div style="width: 56px; height: 56px; border-radius: 50%; background: var(--bg-subtle); display: inline-flex; align-items: center; justify-content: center; font-size: 24px; color: var(--primary); margin-bottom: 12px;">
                                 <i class="fa-solid fa-folder-plus"></i>
                             </div>
@@ -355,8 +372,44 @@ include dirname(__DIR__) . '/layouts/header.php';
                                 <?= htmlspecialchars($cat['code']) ?>
                             </code>
                         </td>
+                        <?php if ($typeFilter === 'service'): ?>
                         <td>
-                            <span class="badge badge-slate"><?= $totalAssigned ?> <?= $totalAssigned === 1 ? 'product' : 'products' ?></span>
+                            <?php $catWorkArea = (($cat['work_area'] ?? '') === 'technician') ? 'technician' : 'wash'; ?>
+                            <?php if ($catWorkArea === 'technician'): ?>
+                                <span class="badge" style="background:#fff7ed;color:#c2410c;border:1px solid #fed7aa;"><i class="fa-solid fa-wrench mr-1"></i> Technician Bay</span>
+                            <?php else: ?>
+                                <span class="badge" style="background:#eff6ff;color:#0369a1;border:1px solid #bae6fd;"><i class="fa-solid fa-soap mr-1"></i> Wash Bay</span>
+                            <?php endif; ?>
+                        </td>
+                        <?php elseif ($typeFilter === 'product'): ?>
+                        <td>
+                            <?php
+                            $linkedServiceId = (int)($cat['install_service_id'] ?? 0);
+                            $linkedServiceName = '';
+                            if ($linkedServiceId > 0) {
+                                foreach ($installServices as $candService) {
+                                    if ((int)$candService['id'] === $linkedServiceId) {
+                                        $linkedServiceName = (Language::current() === 'km' && !empty($candService['name_km']))
+                                            ? $candService['name_km']
+                                            : $candService['name_en'];
+                                        break;
+                                    }
+                                }
+                            }
+                            ?>
+                            <?php if ($linkedServiceName !== ''): ?>
+                                <span class="badge" style="background:#fff7ed;color:#c2410c;border:1px solid #fed7aa;">
+                                    <i class="fa-solid fa-wrench mr-1"></i> <?= htmlspecialchars($linkedServiceName, ENT_QUOTES, 'UTF-8') ?>
+                                </span>
+                            <?php elseif (strtolower((string)($cat['code'] ?? '')) === 'spare_part'): ?>
+                                <span class="text-xs text-muted">Linked per product</span>
+                            <?php else: ?>
+                                <span class="text-xs text-muted">None</span>
+                            <?php endif; ?>
+                        </td>
+                        <?php endif; ?>
+                        <td>
+                            <span class="badge badge-slate"><?= $totalAssigned ?> <?= $totalAssigned === 1 ? $assignedCountLabels['singular'] : $assignedCountLabels['plural'] ?></span>
                         </td>
                         <td><?= htmlspecialchars($createdOn) ?></td>
                         <td>
@@ -436,6 +489,15 @@ include dirname(__DIR__) . '/layouts/header.php';
                     </div>
                 </div>
 
+                <div class="form-group" id="catWorkAreaGroup" style="display:none;">
+                    <label class="form-label">Work Area *</label>
+                    <select name="work_area" id="cat_work_area" class="form-input">
+                        <option value="wash">Wash Bay (Washers &amp; Detailing)</option>
+                        <option value="technician">Technician Bay (Mechanics &amp; Maintenance)</option>
+                    </select>
+                    <div class="text-xs text-muted" style="margin-top:5px;">Wash Bay services route to Washers; Technician Bay services route to Mechanics/Technicians.</div>
+                </div>
+
                 <div class="form-group" id="catInstallServiceGroup" style="display:none;">
                     <label class="form-label">Technician install service</label>
                     <select name="install_service_id" id="cat_install_service_id" class="form-input">
@@ -504,6 +566,15 @@ function syncInstallServiceChoices(code, name) {
 }
 
 function syncInstallServiceField(type) {
+    const workAreaGroup = document.getElementById('catWorkAreaGroup');
+    const workAreaSelect = document.getElementById('cat_work_area');
+    const isServiceCategory = type === 'service';
+    if (workAreaGroup) workAreaGroup.style.display = isServiceCategory ? '' : 'none';
+    if (workAreaSelect) {
+        workAreaSelect.disabled = !isServiceCategory;
+        if (!isServiceCategory) workAreaSelect.value = 'wash';
+    }
+
     const group = document.getElementById('catInstallServiceGroup');
     const select = document.getElementById('cat_install_service_id');
     const isProductCategory = type === 'product';
@@ -539,6 +610,7 @@ function openNewCategoryModal(defaultType) {
     document.getElementById('cat_name_km').value = '';
     document.getElementById('cat_code').value = '';
     document.getElementById('cat_is_active').checked = true;
+    document.getElementById('cat_work_area').value = 'wash';
     document.getElementById('cat_install_service_id').value = '';
     syncInstallServiceField(type);
     openModal('categoryModal');
@@ -571,6 +643,7 @@ function editCategory(btnOrCat) {
     document.getElementById('cat_name_km').value = cat.name_km || '';
     document.getElementById('cat_code').value = cat.code || '';
     document.getElementById('cat_is_active').checked = (cat.is_active == 1);
+    document.getElementById('cat_work_area').value = (cat.work_area === 'technician') ? 'technician' : 'wash';
     document.getElementById('cat_install_service_id').value = cat.install_service_id || '';
     syncInstallServiceField(type);
     openModal('categoryModal');

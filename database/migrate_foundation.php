@@ -207,6 +207,19 @@ function migrateFoundation(bool $force = false): bool {
         $sqliteColumns = static function (PDO $pdo, string $table): array {
             return array_column($pdo->query("PRAGMA table_info(\"{$table}\")")->fetchAll(PDO::FETCH_ASSOC), 'name');
         };
+        $usersColumns = $sqliteColumns($pdo, 'users');
+        if (!in_array('failed_login_attempts', $usersColumns, true)) {
+            $pdo->exec("ALTER TABLE users ADD COLUMN failed_login_attempts INTEGER NOT NULL DEFAULT 0");
+        }
+        if (!in_array('locked_until', $usersColumns, true)) {
+            $pdo->exec("ALTER TABLE users ADD COLUMN locked_until DATETIME DEFAULT NULL");
+        }
+        if (!in_array('must_change_pin', $usersColumns, true)) {
+            $pdo->exec("ALTER TABLE users ADD COLUMN must_change_pin INTEGER NOT NULL DEFAULT 0");
+        }
+        if (!in_array('is_sample_account', $usersColumns, true)) {
+            $pdo->exec("ALTER TABLE users ADD COLUMN is_sample_account INTEGER NOT NULL DEFAULT 0");
+        }
         $ordersColumns = $sqliteColumns($pdo, 'orders');
         if (!in_array('order_uid', $ordersColumns, true)) {
             $pdo->exec("ALTER TABLE orders ADD COLUMN order_uid VARCHAR(64) NULL");

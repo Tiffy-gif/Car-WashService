@@ -112,6 +112,7 @@ if (!Auth::check()) {
 
 // 4a. Handle forced PIN change when admin/owner reset PIN
 if ($action === 'update_pin' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+    Auth::requireAuth();
     if (!verify_csrf()) {
         header('Location: ' . APP_URL . '/index.php?view=change_pin&error=csrf');
         exit;
@@ -131,9 +132,12 @@ if ($action === 'update_pin' && $_SERVER['REQUEST_METHOD'] === 'POST') {
 
     $pdo = Database::getInstance();
     $pinHash = password_hash($newPin, PASSWORD_DEFAULT);
-    $pdo->prepare("UPDATE users SET password_hash = ?, must_change_pin = 0, failed_login_attempts = 0, locked_until = NULL WHERE id = ?")
-        ->execute([$pinHash, Auth::getUserId()]);
+    $pdo->prepare("UPDATE users SET password_hash = ?, local_pin_hash = ?, must_change_pin = 0, failed_login_attempts = 0, locked_until = NULL WHERE id = ?")
+        ->execute([$pinHash, $pinHash, Auth::getUserId()]);
 
+    if (session_status() === PHP_SESSION_ACTIVE) {
+        session_regenerate_id(true);
+    }
     $_SESSION['must_change_pin'] = 0;
     audit_log('PIN_CHANGED', "User changed their PIN following an administrative reset", 'user', (string)Auth::getUserId());
 

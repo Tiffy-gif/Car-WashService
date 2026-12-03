@@ -12,7 +12,8 @@ Auth::requireAuth();
 
 // Permission check
 if (!Auth::can('customers.list') && !Auth::can('vehicle_history.list') && !in_array(Auth::getRole(), ['owner', 'manager', 'cashier', 'admin'], true)) {
-    Auth::denyAccess();
+    http_response_code(403);
+    exit('Access denied: insufficient permissions.');
 }
 
 $pdo = Database::getInstance();
@@ -26,7 +27,10 @@ $msgType = 'success';
 
 // Handle Contact Log POST
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['action'] === 'save_contact_note') {
-    csrf_verify();
+    if (!verify_csrf()) {
+        http_response_code(403);
+        exit('Security token validation failed.');
+    }
     $vehicleId = (int)($_POST['vehicle_id'] ?? 0);
     $quickNote = trim((string)($_POST['quick_note'] ?? ''));
     $customNote = trim((string)($_POST['custom_note'] ?? ''));

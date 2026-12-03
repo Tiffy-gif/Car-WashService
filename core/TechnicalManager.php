@@ -7,6 +7,7 @@ require_once __DIR__ . '/Helpers.php';
 require_once __DIR__ . '/StockControl.php';
 require_once __DIR__ . '/BayManager.php';
 require_once __DIR__ . '/OrderGate.php';
+require_once __DIR__ . '/InstallServiceManager.php';
 
 class TechnicalManager {
 
@@ -49,7 +50,14 @@ class TechnicalManager {
         $existingTasks = $tasksStmt->fetchAll(PDO::FETCH_ASSOC);
 
         // Fetch order items to determine services
-        $itemsStmt = $pdo->prepare("SELECT oi.*, s.category AS service_category FROM order_items oi LEFT JOIN services s ON s.id = oi.service_id WHERE oi.order_id = ? AND oi.item_type IN ('service', 'repair') ORDER BY oi.id ASC");
+        $itemsStmt = $pdo->prepare("
+            SELECT oi.*, s.category AS service_category, c.work_area AS category_work_area
+            FROM order_items oi
+            LEFT JOIN services s ON s.id = oi.service_id
+            LEFT JOIN categories c ON (s.category_id = c.id OR (s.category_id IS NULL AND c.type = 'service' AND c.code = s.category))
+            WHERE oi.order_id = ? AND oi.item_type IN ('service', 'repair')
+            ORDER BY oi.id ASC
+        ");
         $itemsStmt->execute([$orderId]);
         $orderItems = $itemsStmt->fetchAll(PDO::FETCH_ASSOC);
 
@@ -65,10 +73,15 @@ class TechnicalManager {
                 $hasOrderedInspection = true;
                 continue;
             }
-            $isOil = str_contains($nameLower, 'oil change') || str_contains($nameLower, 'oil service');
-            $isTire = str_contains($nameLower, 'tire') || str_contains($nameLower, 'tyre') || str_contains($nameLower, 'wheel balance');
-            if (!$isOil && !$isTire && !in_array($category, ['repair', 'maintenance'], true)) continue;
-            $service = ['type' => $isOil ? 'oil_change' : 'repair', 'title' => $name ?: 'Technical Service'];
+            $workArea = InstallServiceManager::classifyServiceWorkArea([
+                'category' => $category,
+                'work_area' => $it['category_work_area'] ?? '',
+                'name_en' => $name,
+            ]);
+            if ($workArea !== 'technician') continue;
+
+            $taskType = InstallServiceManager::resolveTechnicianTaskType(['name_en' => $name]);
+            $service = ['type' => $taskType, 'title' => $name ?: 'Technical Service'];
             $serviceKey = $service['type'] . ':' . mb_strtolower(trim($service['title']));
             if (isset($seenTechnicalServices[$serviceKey])) continue;
             $seenTechnicalServices[$serviceKey] = true;
@@ -155,7 +168,9 @@ class TechnicalManager {
             self::completeInspectionTaskFromChecklist($pdo, $orderId, $techId, $techName);
         }
 
-        AuditLogger::log('JOB_ORDER_CREATED', "Job Order {$jobUid} initialized with 2 simultaneous lanes (Oil/Mechanical & Guided Inspection) for vehicle {$order['plate_number']}", 'order', (string)$orderId, $techId, $techName ?? 'Technician');
+        if (empty($existingTasks) && ($requiresInspection || !empty($technicalServices))) {
+            AuditLogger::log('JOB_ORDER_CREATED', "Job Order {$jobUid} initialized with 2 simultaneous lanes (Oil/Mechanical & Guided Inspection) for vehicle {$order['plate_number']}", 'order', (string)$orderId, $techId, $techName ?? 'Technician');
+        }
 
         return [
             'success' => true,
@@ -832,88 +847,115 @@ class TechnicalManager {
         string $reviewerName,
         string $reviewerRole = 'stock_control'
     ): array {
-        $stmt = $pdo->prepare("SELECT * FROM parts_requests WHERE id = ?");
-        $stmt->execute([$requestId]);
-        $req = $stmt->fetch(PDO::FETCH_ASSOC);
-
-        if (!$req) {
-            throw new Exception("Parts request ID {$requestId} not found.");
+        $isMysql = (Database::getDriver() === 'mysql');
+        $startedTx = !$pdo->inTransaction();
+        if ($startedTx) {
+            $pdo->beginTransaction();
         }
 
-        if ($req['status'] !== 'pending') {
-            throw new Exception("Parts request is already {$req['status']}.");
+        try {
+            $stmt = $pdo->prepare("SELECT * FROM parts_requests WHERE id = ?" . ($isMysql ? " FOR UPDATE" : ""));
+            $stmt->execute([$requestId]);
+            $req = $stmt->fetch(PDO::FETCH_ASSOC);
+
+            if (!$req) {
+                throw new Exception("Parts request ID {$requestId} not found.");
+            }
+
+            if ($req['status'] !== 'pending') {
+                throw new Exception("Parts request is already {$req['status']}.");
+            }
+
+            $prodId = (int)$req['product_id'];
+            $qty = max(1, (int)$req['qty_requested']);
+            $orderId = (int)$req['order_id'];
+
+            $pStmt = $pdo->prepare("SELECT id, name_en, stock_qty, COALESCE(reserved_qty, 0) AS reserved_qty, price_usd FROM products WHERE id = ?" . ($isMysql ? " FOR UPDATE" : ""));
+            $pStmt->execute([$prodId]);
+            $prod = $pStmt->fetch(PDO::FETCH_ASSOC);
+
+            if (!$prod) {
+                throw new Exception("Product ID {$prodId} not found.");
+            }
+
+            $prevStock = (int)$prod['stock_qty'];
+            $reservedQty = (int)($prod['reserved_qty'] ?? 0);
+            $availableQty = max(0, $prevStock - $reservedQty);
+            if ($prevStock < $qty || $availableQty < $qty) {
+                throw new Exception("Cannot approve: Available stock ({$availableQty} available, {$prevStock} physical) is insufficient for requested quantity ({$qty}).");
+            }
+
+            $newStock = max(0, $prevStock - $qty);
+
+            // Atomically deduct physical stock
+            $updProd = $pdo->prepare("UPDATE products SET stock_qty = stock_qty - ? WHERE id = ? AND stock_qty >= ?");
+            $updProd->execute([$qty, $prodId, $qty]);
+            if ($updProd->rowCount() === 0) {
+                throw new Exception("Cannot approve: Concurrent stock update reduced available inventory.");
+            }
+
+            // Get order number for ledger reference
+            $oStmt = $pdo->prepare("SELECT order_number FROM orders WHERE id = ?");
+            $oStmt->execute([$orderId]);
+            $oNum = (string)$oStmt->fetchColumn();
+
+            // Immutable stock movement ledger entry
+            $movUid = StockControl::addLedgerEntry(
+                $prodId,
+                $prod['name_en'],
+                'used',
+                (float)$qty,
+                (float)$prevStock,
+                (float)$newStock,
+                $oNum ?: "ORD-{$orderId}",
+                "Parts request {$req['request_uid']} approved by {$reviewerName} ({$reviewerRole}) for Order #{$orderId}",
+                $reviewerId
+            );
+
+            // Update parts_request status to approved
+            $pdo->prepare("
+                UPDATE parts_requests
+                SET status = 'approved', reviewed_by_id = ?, reviewed_by_name = ?, reviewed_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+            ")->execute([$reviewerId, $reviewerName, $requestId]);
+
+            // Add part to order_items so it is billed/tracked on the order
+            $pdo->prepare("
+                INSERT INTO order_items (order_id, product_id, service_name, item_type, qty, price_usd)
+                VALUES (?, ?, ?, 'spare_part', ?, ?)
+            ")->execute([$orderId, $prodId, $prod['name_en'], $qty, (float)$prod['price_usd'] * $qty]);
+
+            // Check if other pending requests remain for this order
+            $pendStmt = $pdo->prepare("SELECT COUNT(*) FROM parts_requests WHERE order_id = ? AND status = 'pending'");
+            $pendStmt->execute([$orderId]);
+            $pendingCount = (int)$pendStmt->fetchColumn();
+            if ($pendingCount === 0) {
+                $pdo->prepare("UPDATE orders SET has_pending_parts_request = 0 WHERE id = ?")->execute([$orderId]);
+            }
+
+            // Update tasks parts_status to 'parts_received'
+            $pdo->prepare("UPDATE order_tasks SET parts_status = 'parts_received' WHERE order_id = ?")->execute([$orderId]);
+
+            AuditLogger::log('PARTS_APPROVED', "Stock Control {$reviewerName} approved {$qty}x '{$prod['name_en']}' for Order #{$orderId} ({$req['request_uid']}). Stock deducted from {$prevStock} to {$newStock}.", 'parts_request', $req['request_uid'], $reviewerId, $reviewerName, $reviewerRole);
+
+            if ($startedTx && $pdo->inTransaction()) {
+                $pdo->commit();
+            }
+
+            return [
+                'success' => true,
+                'request_uid' => $req['request_uid'],
+                'movement_uid' => $movUid,
+                'product_name' => $prod['name_en'],
+                'new_stock' => $newStock,
+                'message' => "Parts request approved! Stock moved out and technician notified ('Parts Received')."
+            ];
+        } catch (Throwable $e) {
+            if ($startedTx && $pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            throw $e;
         }
-
-        $prodId = (int)$req['product_id'];
-        $qty = (int)$req['qty_requested'];
-        $orderId = (int)$req['order_id'];
-
-        $pStmt = $pdo->prepare("SELECT id, name_en, stock_qty, price_usd FROM products WHERE id = ?");
-        $pStmt->execute([$prodId]);
-        $prod = $pStmt->fetch(PDO::FETCH_ASSOC);
-
-        if (!$prod) {
-            throw new Exception("Product ID {$prodId} not found.");
-        }
-
-        $prevStock = (int)$prod['stock_qty'];
-        if ($prevStock < $qty) {
-            throw new Exception("Cannot approve: Physical stock ({$prevStock}) is insufficient for requested quantity ({$qty}).");
-        }
-
-        $newStock = max(0, $prevStock - $qty);
-
-        // Deduct physical stock
-        $pdo->prepare("UPDATE products SET stock_qty = ? WHERE id = ?")->execute([$newStock, $prodId]);
-
-        // Get order number for ledger reference
-        $oNum = (string)$pdo->query("SELECT order_number FROM orders WHERE id = {$orderId}")->fetchColumn();
-
-        // Immutable stock movement ledger entry
-        $movUid = StockControl::addLedgerEntry(
-            $prodId,
-            $prod['name_en'],
-            'used',
-            (float)$qty,
-            (float)$prevStock,
-            (float)$newStock,
-            $oNum ?: "ORD-{$orderId}",
-            "Parts request {$req['request_uid']} approved by {$reviewerName} ({$reviewerRole}) for Order #{$orderId}",
-            $reviewerId
-        );
-
-        // Update parts_request status to approved
-        $pdo->prepare("
-            UPDATE parts_requests 
-            SET status = 'approved', reviewed_by_id = ?, reviewed_by_name = ?, reviewed_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
-            WHERE id = ?
-        ")->execute([$reviewerId, $reviewerName, $requestId]);
-
-        // Add part to order_items so it is billed/tracked on the order
-        $pdo->prepare("
-            INSERT INTO order_items (order_id, product_id, service_name, item_type, qty, price_usd)
-            VALUES (?, ?, ?, 'spare_part', ?, ?)
-        ")->execute([$orderId, $prodId, $prod['name_en'], $qty, (float)$prod['price_usd'] * $qty]);
-
-        // Check if other pending requests remain for this order
-        $pendingCount = (int)$pdo->query("SELECT COUNT(*) FROM parts_requests WHERE order_id = {$orderId} AND status = 'pending'")->fetchColumn();
-        if ($pendingCount === 0) {
-            $pdo->prepare("UPDATE orders SET has_pending_parts_request = 0 WHERE id = ?")->execute([$orderId]);
-        }
-
-        // Update tasks parts_status to 'parts_received'
-        $pdo->prepare("UPDATE order_tasks SET parts_status = 'parts_received' WHERE order_id = ?")->execute([$orderId]);
-
-        AuditLogger::log('PARTS_APPROVED', "Stock Control {$reviewerName} approved {$qty}x '{$prod['name_en']}' for Order #{$orderId} ({$req['request_uid']}). Stock deducted from {$prevStock} to {$newStock}.", 'parts_request', $req['request_uid'], $reviewerId, $reviewerName, $reviewerRole);
-
-        return [
-            'success' => true,
-            'request_uid' => $req['request_uid'],
-            'movement_uid' => $movUid,
-            'product_name' => $prod['name_en'],
-            'new_stock' => $newStock,
-            'message' => "Parts request approved! Stock moved out and technician notified ('Parts Received')."
-        ];
     }
 
     /**

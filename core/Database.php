@@ -101,6 +101,11 @@ class Database {
 
     public static function setInstance(?PDO $instance): void {
         self::$instance = $instance;
+        if ($instance !== null) {
+            try {
+                self::$driver = (string)$instance->getAttribute(PDO::ATTR_DRIVER_NAME);
+            } catch (Throwable $t) {}
+        }
     }
 
     private function __construct() {}

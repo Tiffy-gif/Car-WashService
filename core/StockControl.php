@@ -66,7 +66,8 @@ class StockControl {
         ?int $userId = null,
         bool $isManagerOverride = false,
         ?string $managerUsername = null,
-        ?string $managerPin = null
+        ?string $managerPin = null,
+        bool $overrideAlreadyAuthorized = false
     ): array {
         $pdo = Database::getInstance();
 
@@ -75,13 +76,17 @@ class StockControl {
             if (!$isManagerOverride) {
                 throw new Exception($check['message']);
             }
-            // Verify Manager PIN for override
-            if (empty($managerUsername) || empty($managerPin)) {
-                throw new Exception("Manager username and 6-digit PIN are required to override zero-stock sale for '{$check['product_name']}'.");
+            if ($overrideAlreadyAuthorized) {
+                $overrideNote = " [Manager Override Authorized]";
+            } else {
+                // Verify Manager PIN for override
+                if (empty($managerUsername) || empty($managerPin)) {
+                    throw new Exception("Manager username and 6-digit PIN are required to override zero-stock sale for '{$check['product_name']}'.");
+                }
+                $mgr = CashierControl::verifyManagerPin($managerUsername, $managerPin);
+                $overrideNote = " [Manager Override by {$mgr['manager_name']}]";
+                AuditLogger::log('STOCK_OVERRIDE', "Zero-stock sale overridden for product '{$check['product_name']}' on order {$orderNumber} by Manager {$mgr['manager_name']}", 'product', (string)$productId);
             }
-            $mgr = CashierControl::verifyManagerPin($managerUsername, $managerPin);
-            $overrideNote = " [Manager Override by {$mgr['manager_name']}]";
-            AuditLogger::log('STOCK_OVERRIDE', "Zero-stock sale overridden for product '{$check['product_name']}' on order {$orderNumber} by Manager {$mgr['manager_name']}", 'product', (string)$productId);
         } else {
             $overrideNote = "";
         }
@@ -122,20 +127,27 @@ class StockControl {
     }
 
     /**
-     * Release reserved stock when an order is cancelled.
+     * Release reserved stock when an order is cancelled (idempotent).
      */
     public static function releaseOrderReservations(int $orderId, string $orderNumber, ?int $userId = null, string $reason = 'Order cancelled'): void {
         $pdo = Database::getInstance();
+        $chkStmt = $pdo->prepare("SELECT COUNT(*) FROM stock_movements WHERE reference_id = ? AND movement_type IN ('released', 'used')");
+        $chkStmt->execute([$orderNumber]);
+        if ((int)$chkStmt->fetchColumn() > 0) {
+            return;
+        }
+
         $itemsStmt = $pdo->prepare("SELECT product_id, service_name, qty FROM order_items WHERE order_id = ? AND product_id IS NOT NULL");
         $itemsStmt->execute([$orderId]);
         $items = $itemsStmt->fetchAll(PDO::FETCH_ASSOC);
+        $isMysql = (Database::getDriver() === 'mysql');
 
         foreach ($items as $item) {
             $pId = (int)$item['product_id'];
             $qty = (int)$item['qty'];
             if ($pId <= 0 || $qty <= 0) continue;
 
-            $pStmt = $pdo->prepare("SELECT id, name_en, stock_qty, reserved_qty FROM products WHERE id = ?");
+            $pStmt = $pdo->prepare("SELECT id, name_en, stock_qty, reserved_qty FROM products WHERE id = ?" . ($isMysql ? " FOR UPDATE" : ""));
             $pStmt->execute([$pId]);
             $p = $pStmt->fetch(PDO::FETCH_ASSOC);
             if (!$p) continue;
@@ -163,20 +175,27 @@ class StockControl {
     }
 
     /**
-     * Commit reserved stock into used/sold when order payment is confirmed.
+     * Commit reserved stock into used/sold when order payment is confirmed (idempotent).
      */
     public static function commitOrderStock(int $orderId, string $orderNumber, ?int $userId = null): void {
         $pdo = Database::getInstance();
+        $chkStmt = $pdo->prepare("SELECT COUNT(*) FROM stock_movements WHERE reference_id = ? AND movement_type = 'used'");
+        $chkStmt->execute([$orderNumber]);
+        if ((int)$chkStmt->fetchColumn() > 0) {
+            return;
+        }
+
         $itemsStmt = $pdo->prepare("SELECT product_id, service_name, qty FROM order_items WHERE order_id = ? AND product_id IS NOT NULL");
         $itemsStmt->execute([$orderId]);
         $items = $itemsStmt->fetchAll(PDO::FETCH_ASSOC);
+        $isMysql = (Database::getDriver() === 'mysql');
 
         foreach ($items as $item) {
             $pId = (int)$item['product_id'];
             $qty = (int)$item['qty'];
             if ($pId <= 0 || $qty <= 0) continue;
 
-            $pStmt = $pdo->prepare("SELECT id, name_en, stock_qty, reserved_qty FROM products WHERE id = ?");
+            $pStmt = $pdo->prepare("SELECT id, name_en, stock_qty, reserved_qty FROM products WHERE id = ?" . ($isMysql ? " FOR UPDATE" : ""));
             $pStmt->execute([$pId]);
             $p = $pStmt->fetch(PDO::FETCH_ASSOC);
             if (!$p) continue;
@@ -197,6 +216,64 @@ class StockControl {
                 (float)$newStock,
                 $orderNumber,
                 "Stock used/sold on paid order {$orderNumber}",
+                $userId
+            );
+        }
+    }
+
+    /**
+     * Restore sold stock or release reservations when cancelling an order (idempotent).
+     */
+    public static function restoreOrReleaseForOrder(PDO $pdo, int $orderId, string $orderNumber, ?int $userId = null, string $reason = 'Order cancelled'): void {
+        $mvStmt = $pdo->prepare("SELECT DISTINCT movement_type FROM stock_movements WHERE reference_id = ?");
+        $mvStmt->execute([$orderNumber]);
+        $mvTypes = $mvStmt->fetchAll(PDO::FETCH_COLUMN) ?: [];
+
+        if (in_array('returned', $mvTypes, true) || in_array('released', $mvTypes, true)) {
+            return;
+        }
+
+        if (in_array('reserved', $mvTypes, true) && !in_array('used', $mvTypes, true)) {
+            self::releaseOrderReservations($orderId, $orderNumber, $userId, $reason);
+            return;
+        }
+
+        $ordStmt = $pdo->prepare("SELECT payment_status FROM orders WHERE id = ?");
+        $ordStmt->execute([$orderId]);
+        $payStatus = strtolower((string)($ordStmt->fetchColumn() ?: ''));
+
+        if (!in_array('used', $mvTypes, true) && $payStatus !== 'paid') {
+            return;
+        }
+
+        $itemsStmt = $pdo->prepare("SELECT product_id, qty FROM order_items WHERE order_id = ? AND product_id IS NOT NULL AND item_type IN ('product', 'spare_part')");
+        $itemsStmt->execute([$orderId]);
+        $items = $itemsStmt->fetchAll(PDO::FETCH_ASSOC);
+        $isMysql = (Database::getDriver() === 'mysql');
+
+        foreach ($items as $item) {
+            $pId = (int)$item['product_id'];
+            $qty = (int)$item['qty'];
+            if ($pId <= 0 || $qty <= 0) continue;
+
+            $pStmt = $pdo->prepare("SELECT id, name_en, stock_qty FROM products WHERE id = ?" . ($isMysql ? " FOR UPDATE" : ""));
+            $pStmt->execute([$pId]);
+            $p = $pStmt->fetch(PDO::FETCH_ASSOC);
+            if (!$p) continue;
+
+            $prevStock = (int)$p['stock_qty'];
+            $newStock = $prevStock + $qty;
+            $pdo->prepare("UPDATE products SET stock_qty = ? WHERE id = ?")->execute([$newStock, $pId]);
+
+            self::addLedgerEntry(
+                $pId,
+                $p['name_en'],
+                'returned',
+                (float)$qty,
+                (float)$prevStock,
+                (float)$newStock,
+                $orderNumber,
+                "Stock returned on order cancel: {$reason}",
                 $userId
             );
         }

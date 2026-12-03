@@ -6,6 +6,7 @@ require_once __DIR__ . '/Auth.php';
 require_once __DIR__ . '/TechnicalManager.php';
 require_once __DIR__ . '/NotificationManager.php';
 require_once __DIR__ . '/OrderGate.php';
+require_once __DIR__ . '/InstallServiceManager.php';
 
 class BayManager {
 
@@ -407,9 +408,15 @@ class BayManager {
                     $currentCar['next_service_name'] = $pendingTaskStmt->fetchColumn() ?: null;
                 }
 
-                $durationStmt = $pdo->prepare("SELECT COALESCE(SUM(va.duration_minutes), 0) FROM order_visit_addons va JOIN orders ao ON ao.id = va.addon_order_id WHERE va.parent_order_id = ? AND va.workflow_mode = 'same_bay' AND ao.status NOT IN ('cancelled', 'finished', 'paid')");
-                $durationStmt->execute([(int)$r['order_id']]);
-                $currentCar['target_duration_minutes'] = max(1, (int)($r['estimated_duration_minutes'] ?? 0) + (int)$durationStmt->fetchColumn());
+                require_once __DIR__ . '/SmartQueueEngine.php';
+                $bayArea = (($r['bay_type'] ?? '') === 'oil_change') ? 'technician' : 'wash';
+                $bayTargetMinutes = SmartQueueEngine::calculateOrderBayDuration($pdo, (int)$r['order_id'], $bayArea);
+                if ($bayTargetMinutes <= 0) {
+                    $durationStmt = $pdo->prepare("SELECT COALESCE(SUM(va.duration_minutes), 0) FROM order_visit_addons va JOIN orders ao ON ao.id = va.addon_order_id WHERE va.parent_order_id = ? AND va.workflow_mode = 'same_bay' AND ao.status NOT IN ('cancelled', 'finished', 'paid')");
+                    $durationStmt->execute([(int)$r['order_id']]);
+                    $bayTargetMinutes = (int)($r['estimated_duration_minutes'] ?? 0) + (int)$durationStmt->fetchColumn();
+                }
+                $currentCar['target_duration_minutes'] = max(1, $bayTargetMinutes);
             }
 
             $skillTag = $r['skill_tag'] ?? ($r['bay_type'] === 'oil_change' ? 'oil_only' : 'wash_only');
@@ -463,22 +470,19 @@ class BayManager {
             return true;
         }
 
-        // Check categories of items
+        // Check service work_area/category only (product purchases never create bay work)
         $catCheck = $pdo->prepare("
-            SELECT COUNT(*) FROM order_items oi
-            LEFT JOIN services s ON oi.service_id = s.id
-            LEFT JOIN products p ON oi.product_id = p.id
-            WHERE oi.order_id = ? AND (
-                s.category IN ('repair', 'maintenance', 'care')
-                OR p.category IN ('engine_oil', 'oil_filter', 'fluid', 'spare_part')
-                OR LOWER(oi.service_name) LIKE '%tire%'
-                OR LOWER(oi.service_name) LIKE '%tyre%'
-                OR LOWER(oi.service_name) LIKE '%wheel balance%'
-            )
+            SELECT s.category, s.name_en, c.work_area AS category_work_area
+            FROM order_items oi
+            INNER JOIN services s ON oi.service_id = s.id
+            LEFT JOIN categories c ON (s.category_id = c.id OR (s.category_id IS NULL AND c.type = 'service' AND c.code = s.category))
+            WHERE oi.order_id = ? AND oi.item_type IN ('service', 'repair')
         ");
         $catCheck->execute([$orderId]);
-        if (((int)$catCheck->fetchColumn()) > 0) {
-            return true;
+        foreach ($catCheck->fetchAll(PDO::FETCH_ASSOC) as $svcRow) {
+            if (InstallServiceManager::classifyServiceWorkArea($svcRow) === 'technician') {
+                return true;
+            }
         }
 
         return false;
@@ -616,7 +620,17 @@ class BayManager {
 
         // Bay work comes only from valid service rows; product categories and
         // legacy repair flags cannot create wash or technician jobs.
-        $serviceItemsStmt = $pdo->prepare("SELECT oi.*, s.category AS service_category FROM order_items oi INNER JOIN services s ON s.id = oi.service_id WHERE oi.order_id = ? AND oi.item_type IN ('service', 'repair') ORDER BY oi.id ASC");
+        $serviceItemsStmt = $pdo->prepare("
+            SELECT oi.*, s.category AS service_category, c.work_area AS category_work_area,
+                   COALESCE(sp.estimated_minutes, s.base_duration_minutes, 15) AS per_vehicle_minutes
+            FROM order_items oi
+            INNER JOIN services s ON s.id = oi.service_id
+            LEFT JOIN categories c ON (s.category_id = c.id OR (s.category_id IS NULL AND c.type = 'service' AND c.code = s.category))
+            LEFT JOIN orders o ON o.id = oi.order_id
+            LEFT JOIN service_prices sp ON sp.service_id = s.id AND sp.vehicle_type = o.vehicle_type
+            WHERE oi.order_id = ? AND oi.item_type IN ('service', 'repair')
+            ORDER BY oi.id ASC
+        ");
         $serviceItemsStmt->execute([$orderId]);
         $serviceItems = $serviceItemsStmt->fetchAll(PDO::FETCH_ASSOC);
         if (!$serviceItems) return [];
@@ -675,58 +689,71 @@ class BayManager {
                 $items = $serviceItems;
 
                 $hasWash = false;
-                $hasOil = false;
+                $washTotalMinutes = 0;
+                $techServices = [];
+                $techTotalMinutes = 0;
 
                 foreach ($items as $it) {
-                    $sc = strtolower(trim((string)($it['service_category'] ?? '')));
-                    $name = strtolower((string)($it['service_name'] ?? ''));
-
-                    if (in_array($sc, ['wash', 'washing', 'washing_services', 'detailing'], true) || str_contains($name, 'wash') || str_contains($name, 'vacuum')) {
+                    $itemMins = max(1, (int)($it['per_vehicle_minutes'] ?? 15)) * max(1, (int)($it['qty'] ?? 1));
+                    $workArea = InstallServiceManager::classifyServiceWorkArea([
+                        'category' => $it['service_category'] ?? '',
+                        'work_area' => $it['category_work_area'] ?? '',
+                        'name_en' => $it['service_name'] ?? '',
+                    ]);
+                    if ($workArea === 'technician') {
+                        $techType = InstallServiceManager::resolveTechnicianTaskType([
+                            'name_en' => $it['service_name'] ?? '',
+                        ]);
+                        $techTitle = trim((string)($it['service_name'] ?? '')) ?: ($techType === 'oil_change' ? 'Engine Oil Change & Inspection' : 'Technical Repair Service');
+                        $techKey = $techType . ':' . mb_strtolower($techTitle);
+                        if (!isset($techServices[$techKey])) {
+                            $techServices[$techKey] = ['type' => $techType, 'title' => $techTitle, 'minutes' => $itemMins];
+                        } else {
+                            $techServices[$techKey]['minutes'] += $itemMins;
+                        }
+                        $techTotalMinutes += $itemMins;
+                    } else {
                         $hasWash = true;
-                    }
-                    if (in_array($sc, ['repair', 'maintenance', 'care', 'oil', 'technical'], true) ||
-                        str_contains($name, 'oil') || str_contains($name, 'filter') || str_contains($name, 'repair') ||
-                        str_contains($name, 'tire') || str_contains($name, 'tyre') || str_contains($name, 'wheel balance')) {
-                        $hasOil = true;
+                        $washTotalMinutes += $itemMins;
                     }
                 }
+                $hasTech = !empty($techServices);
 
                 // Do not invent a default wash task for unclassified services.
-                if (!$hasWash && !$hasOil) {
+                if (!$hasWash && !$hasTech) {
                     if (!$wasInTransaction && $pdo->inTransaction()) $pdo->commit();
                     return [];
                 }
 
-                $isMixed = ($hasWash && $hasOil) ? 1 : 0;
-                $pdo->prepare("UPDATE orders SET is_mixed = ? WHERE id = ?")->execute([$isMixed, $orderId]);
+                $isMixed = ($hasWash && $hasTech) ? 1 : 0;
+                $orderTotalMinutes = $washTotalMinutes + $techTotalMinutes;
+                $pdo->prepare("UPDATE orders SET is_mixed = ?, estimated_duration_minutes = COALESCE(NULLIF(estimated_duration_minutes, 0), ?) WHERE id = ?")
+                    ->execute([$isMixed, $orderTotalMinutes, $orderId]);
 
                 $repairFinished = (!empty($order['repair_status']) && strtolower(trim((string)$order['repair_status'])) === 'finished');
 
                 $insTask = $pdo->prepare("
-                    INSERT INTO order_tasks (order_id, task_type, title, sequence, status, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                    INSERT INTO order_tasks (order_id, task_type, title, sequence, status, base_duration_minutes, estimated_duration_minutes, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
                 ");
 
                 if ($isMixed) {
-                    if ($repairFinished) {
-                        // Historical mixed order with finished mechanical service:
-                        // Step 1: completed, Step 2: waiting in Wash Queue, Step 3: pending_prereq on Finishing Pad
-                        $insTask->execute([$orderId, 'oil_change', 'Engine Oil Change & Inspection (Step 1)', 1, 'completed']);
-                        $insTask->execute([$orderId, 'wash', 'Exterior & Interior Wash (Step 2)', 2, 'waiting']);
-                        $insTask->execute([$orderId, 'qc', 'Finishing Pad Quality Control (QC)', 3, 'pending_prereq']);
-                    } else {
-                        // Standard mixed order: Lift First (Step 1: waiting, Step 2: pending_prereq, Step 3: pending_prereq)
-                        $insTask->execute([$orderId, 'oil_change', 'Engine Oil Change & Inspection (Step 1)', 1, 'waiting']);
-                        $insTask->execute([$orderId, 'wash', 'Exterior & Interior Wash (Step 2)', 2, 'pending_prereq']);
-                        $insTask->execute([$orderId, 'qc', 'Finishing Pad Quality Control (QC)', 3, 'pending_prereq']);
+                    $seq = 1;
+                    foreach ($techServices as $ts) {
+                        $insTask->execute([$orderId, $ts['type'], $ts['title'], $seq++, $repairFinished ? 'completed' : 'waiting', $ts['minutes'], $ts['minutes']]);
                     }
-                } elseif ($hasOil) {
+                    $insTask->execute([$orderId, 'wash', 'Exterior & Interior Wash', $seq++, $repairFinished ? 'waiting' : 'pending_prereq', $washTotalMinutes, $washTotalMinutes]);
+                    $insTask->execute([$orderId, 'qc', 'Finishing Pad Quality Control (QC)', $seq, 'pending_prereq', 5, 5]);
+                } elseif ($hasTech) {
                     // Mechanical-only order: completes in Bay 4, bypasses wash & wash QC
-                    $insTask->execute([$orderId, 'oil_change', 'Engine Oil Change & Technical Service', 1, 'waiting']);
+                    $seq = 1;
+                    foreach ($techServices as $ts) {
+                        $insTask->execute([$orderId, $ts['type'], $ts['title'], $seq++, 'waiting', $ts['minutes'], $ts['minutes']]);
+                    }
                 } else {
                     // Wash-only order: Step 1 wash, Step 2 Finishing Pad QC
-                    $insTask->execute([$orderId, 'wash', 'Car Wash Service', 1, 'waiting']);
-                    $insTask->execute([$orderId, 'qc', 'Finishing Pad Quality Control (QC)', 2, 'pending_prereq']);
+                    $insTask->execute([$orderId, 'wash', 'Car Wash Service', 1, 'waiting', $washTotalMinutes, $washTotalMinutes]);
+                    $insTask->execute([$orderId, 'qc', 'Finishing Pad Quality Control (QC)', 2, 'pending_prereq', 5, 5]);
                 }
 
                 $existing->execute([$orderId]);
@@ -784,9 +811,10 @@ class BayManager {
         $tasks = $existing->fetchAll(PDO::FETCH_ASSOC);
 
         $itemsStmt = $pdo->prepare("
-            SELECT oi.*, s.category as service_category
+            SELECT oi.*, s.category AS service_category, c.work_area AS category_work_area
             FROM order_items oi
             INNER JOIN services s ON oi.service_id = s.id
+            LEFT JOIN categories c ON (s.category_id = c.id OR (s.category_id IS NULL AND c.type = 'service' AND c.code = s.category))
             WHERE oi.order_id = ? AND oi.item_type IN ('service', 'repair')
             ORDER BY oi.id ASC
         ");
@@ -796,93 +824,74 @@ class BayManager {
         if (!empty($tasks)) return $tasks;
 
         $hasWash = false;
-        $hasOil = false;
+        $techServices = [];
 
         foreach ($items as $it) {
-            $sc = strtolower(trim((string)($it['service_category'] ?? '')));
-            $name = strtolower((string)($it['service_name'] ?? ''));
-
-            if (in_array($sc, ['wash', 'washing', 'washing_services', 'detailing'], true) || str_contains($name, 'wash') || str_contains($name, 'vacuum')) {
+            $workArea = InstallServiceManager::classifyServiceWorkArea([
+                'category' => $it['service_category'] ?? '',
+                'work_area' => $it['category_work_area'] ?? '',
+                'name_en' => $it['service_name'] ?? '',
+            ]);
+            if ($workArea === 'technician') {
+                $techType = InstallServiceManager::resolveTechnicianTaskType([
+                    'name_en' => $it['service_name'] ?? '',
+                ]);
+                $techTitle = trim((string)($it['service_name'] ?? '')) ?: ($techType === 'oil_change' ? 'Engine Oil Change & Technical Service' : 'Technical Repair Service');
+                $techKey = $techType . ':' . mb_strtolower($techTitle);
+                if (!isset($techServices[$techKey])) {
+                    $techServices[$techKey] = ['type' => $techType, 'title' => $techTitle];
+                }
+            } else {
                 $hasWash = true;
             }
-            if (in_array($sc, ['repair', 'maintenance', 'care', 'oil', 'technical'], true) ||
-                str_contains($name, 'oil') || str_contains($name, 'filter') || str_contains($name, 'repair') ||
-                str_contains($name, 'tire') || str_contains($name, 'tyre') || str_contains($name, 'wheel balance')) {
-                $hasOil = true;
-            }
         }
+        $hasTech = !empty($techServices);
 
-        if (!$hasWash && !$hasOil) return [];
+        if (!$hasWash && !$hasTech) return [];
 
-        $isMixed = ($hasWash && $hasOil);
+        $isMixed = ($hasWash && $hasTech);
         $simulated = [];
         if ($isMixed) {
             $repairFinished = (!empty($order['repair_status']) && strtolower(trim((string)$order['repair_status'])) === 'finished');
-
-            if ($repairFinished) {
-                // Historical mixed order with finished mechanical service:
-                // Step 1: completed, Step 2: waiting in Wash Queue, Step 3: pending_prereq on Finishing Pad
+            $seq = 1;
+            foreach ($techServices as $ts) {
                 $simulated[] = [
                     'id' => 0,
                     'order_id' => $orderId,
-                    'task_type' => 'oil_change',
-                    'title' => 'Engine Oil Change & Inspection (Step 1)',
-                    'sequence' => 1,
-                    'status' => 'completed'
-                ];
-                $simulated[] = [
-                    'id' => 0,
-                    'order_id' => $orderId,
-                    'task_type' => 'wash',
-                    'title' => 'Exterior & Interior Wash (Step 2)',
-                    'sequence' => 2,
-                    'status' => 'waiting'
-                ];
-                $simulated[] = [
-                    'id' => 0,
-                    'order_id' => $orderId,
-                    'task_type' => 'qc',
-                    'title' => 'Finishing Pad Quality Control (QC)',
-                    'sequence' => 3,
-                    'status' => 'pending_prereq'
-                ];
-            } else {
-                // Historical mixed order with unfinished mechanical service:
-                // Step 1: waiting in Technical Queue (Lift First), Step 2: pending_prereq (Wash Second), Step 3: pending_prereq (QC)
-                $simulated[] = [
-                    'id' => 0,
-                    'order_id' => $orderId,
-                    'task_type' => 'oil_change',
-                    'title' => 'Engine Oil Change & Inspection (Step 1)',
-                    'sequence' => 1,
-                    'status' => 'waiting'
-                ];
-                $simulated[] = [
-                    'id' => 0,
-                    'order_id' => $orderId,
-                    'task_type' => 'wash',
-                    'title' => 'Exterior & Interior Wash (Step 2)',
-                    'sequence' => 2,
-                    'status' => 'pending_prereq'
-                ];
-                $simulated[] = [
-                    'id' => 0,
-                    'order_id' => $orderId,
-                    'task_type' => 'qc',
-                    'title' => 'Finishing Pad Quality Control (QC)',
-                    'sequence' => 3,
-                    'status' => 'pending_prereq'
+                    'task_type' => $ts['type'],
+                    'title' => $ts['title'],
+                    'sequence' => $seq++,
+                    'status' => $repairFinished ? 'completed' : 'waiting'
                 ];
             }
-        } elseif ($hasOil) {
             $simulated[] = [
                 'id' => 0,
                 'order_id' => $orderId,
-                'task_type' => 'oil_change',
-                'title' => 'Engine Oil Change & Technical Service',
-                'sequence' => 1,
-                'status' => 'waiting'
+                'task_type' => 'wash',
+                'title' => 'Exterior & Interior Wash',
+                'sequence' => $seq++,
+                'status' => $repairFinished ? 'waiting' : 'pending_prereq'
             ];
+            $simulated[] = [
+                'id' => 0,
+                'order_id' => $orderId,
+                'task_type' => 'qc',
+                'title' => 'Finishing Pad Quality Control (QC)',
+                'sequence' => $seq,
+                'status' => 'pending_prereq'
+            ];
+        } elseif ($hasTech) {
+            $seq = 1;
+            foreach ($techServices as $ts) {
+                $simulated[] = [
+                    'id' => 0,
+                    'order_id' => $orderId,
+                    'task_type' => $ts['type'],
+                    'title' => $ts['title'],
+                    'sequence' => $seq++,
+                    'status' => 'waiting'
+                ];
+            }
         } else {
             $simulated[] = [
                 'id' => 0,
@@ -1010,7 +1019,7 @@ class BayManager {
             // Determine if next required step is technical vs wash
             $isTechNext = false;
             if ($activeTask) {
-                $isTechNext = ($activeTask['task_type'] === 'oil_change');
+                $isTechNext = self::isTechnicalTaskType((string)$activeTask['task_type']);
             } else {
                 $isTechNext = self::isTechnicalOrder($ord, $pdo);
             }
@@ -1327,10 +1336,11 @@ class BayManager {
             $candidateStmt->execute([$visitParentId]);
             $next = $candidateStmt->fetch(PDO::FETCH_ASSOC);
             if ($next) {
-                $taskStatus = ($next['task_type'] === 'oil_change') ? 'ready_for_tech' : 'waiting';
+                $isTechTask = self::isTechnicalTaskType((string)$next['task_type']);
+                $taskStatus = $isTechTask ? 'ready_for_tech' : 'waiting';
                 $pdo->prepare("UPDATE order_tasks SET status = ?, updated_at = ? WHERE id = ? AND status = 'pending_prereq'")
                     ->execute([$taskStatus, $now, (int)$next['task_id']]);
-                $pdo->prepare("UPDATE orders SET status = 'waiting', bay_id = NULL, arrived_at = COALESCE(arrived_at, ?), repair_status = CASE WHEN ? = 'oil_change' THEN 'waiting_tech' ELSE repair_status END WHERE id = ? AND status = 'addon_pending'")
+                $pdo->prepare("UPDATE orders SET status = 'waiting', bay_id = NULL, arrived_at = COALESCE(arrived_at, ?), repair_status = CASE WHEN ? IN ('oil_change', 'repair') THEN 'waiting_tech' ELSE repair_status END WHERE id = ? AND status = 'addon_pending'")
                     ->execute([$now, $next['task_type'], (int)$next['id']]);
                 return;
             }
@@ -1342,17 +1352,17 @@ class BayManager {
 
     /** Release the next service appended to an unpaid visit after QC completes. */
     private static function activatePendingVisitTask(PDO $pdo, int $orderId, string $now): ?array {
-        $stmt = $pdo->prepare("SELECT id, task_type, title FROM order_tasks WHERE order_id = ? AND task_type IN ('wash', 'oil_change') AND status = 'pending_prereq' ORDER BY sequence, id LIMIT 1");
+        $stmt = $pdo->prepare("SELECT id, task_type, title FROM order_tasks WHERE order_id = ? AND task_type IN ('wash', 'oil_change', 'repair') AND status = 'pending_prereq' ORDER BY sequence, id LIMIT 1");
         $stmt->execute([$orderId]);
         $task = $stmt->fetch(PDO::FETCH_ASSOC);
         if (!$task) {
             return null;
         }
 
-        $taskStatus = $task['task_type'] === 'oil_change' ? 'ready_for_tech' : 'waiting';
+        $taskStatus = self::isTechnicalTaskType((string)$task['task_type']) ? 'ready_for_tech' : 'waiting';
         $pdo->prepare("UPDATE order_tasks SET status = ?, updated_at = ? WHERE id = ? AND status = 'pending_prereq'")
             ->execute([$taskStatus, $now, (int)$task['id']]);
-        $pdo->prepare("UPDATE orders SET status = 'waiting', bay_id = NULL, arrived_at = COALESCE(arrived_at, ?), repair_status = CASE WHEN ? = 'oil_change' THEN 'waiting_tech' ELSE repair_status END WHERE id = ?")
+        $pdo->prepare("UPDATE orders SET status = 'waiting', bay_id = NULL, arrived_at = COALESCE(arrived_at, ?), repair_status = CASE WHEN ? IN ('oil_change', 'repair') THEN 'waiting_tech' ELSE repair_status END WHERE id = ?")
             ->execute([$now, $task['task_type'], $orderId]);
         return $task;
     }
@@ -1486,6 +1496,13 @@ class BayManager {
     }
 
     /**
+     * Whether a task_type routes to the Technician Bay rather than Wash Bay.
+     */
+    public static function isTechnicalTaskType(string $taskType): bool {
+        return in_array($taskType, ['oil_change', 'repair'], true);
+    }
+
+    /**
      * Check if a bay's skill_tag allows a specific task_type.
      */
     public static function isBaySkillCompatible(string $skillTag, string $taskType): bool {
@@ -1495,7 +1512,7 @@ class BayManager {
         if ($taskType === 'wash') {
             return in_array($skillTag, ['wash_only', 'wash_and_oil', 'wash_detail', 'detailing'], true);
         }
-        if ($taskType === 'oil_change') {
+        if (self::isTechnicalTaskType($taskType)) {
             return in_array($skillTag, ['oil_only', 'wash_and_oil'], true);
         }
         if ($taskType === 'detailing') {
@@ -1568,9 +1585,9 @@ class BayManager {
                         ->execute([$now, $userId, $now, $orderId]);
                     self::finishSameBayVisitAddons($pdo, $orderId, $now);
 
-                    $directTech = $pdo->prepare("SELECT id FROM order_tasks WHERE order_id = ? AND task_type = 'oil_change' AND status NOT IN ('completed', 'cancelled') LIMIT 1" . $forUpdate);
+                    $directTech = $pdo->prepare("SELECT id FROM order_tasks WHERE order_id = ? AND task_type IN ('oil_change', 'repair') AND status NOT IN ('completed', 'cancelled') LIMIT 1" . $forUpdate);
                     $directTech->execute([$orderId]);
-                    $addonTech = $pdo->prepare("SELECT 1 FROM order_visit_addons va JOIN orders ao ON ao.id = va.addon_order_id JOIN order_tasks ot ON ot.order_id = ao.id WHERE va.parent_order_id = ? AND va.workflow_mode = 'next' AND ao.status = 'addon_pending' AND ot.task_type = 'oil_change' AND ot.status = 'pending_prereq' LIMIT 1");
+                    $addonTech = $pdo->prepare("SELECT 1 FROM order_visit_addons va JOIN orders ao ON ao.id = va.addon_order_id JOIN order_tasks ot ON ot.order_id = ao.id WHERE va.parent_order_id = ? AND va.workflow_mode = 'next' AND ao.status = 'addon_pending' AND ot.task_type IN ('oil_change', 'repair') AND ot.status = 'pending_prereq' LIMIT 1");
                     $addonTech->execute([$orderId]);
                     $hasNextTech = (bool)$directTech->fetchColumn() || (bool)$addonTech->fetchColumn();
                     if (!$hasNextTech) {
@@ -1617,12 +1634,12 @@ class BayManager {
             }
 
             $now = date('Y-m-d H:i:s');
-            $techStmt = $pdo->prepare("SELECT id FROM order_tasks WHERE order_id = ? AND task_type = 'oil_change' AND status NOT IN ('completed', 'cancelled') ORDER BY sequence, id LIMIT 1" . $forUpdate);
+            $techStmt = $pdo->prepare("SELECT id FROM order_tasks WHERE order_id = ? AND task_type IN ('oil_change', 'repair') AND status NOT IN ('completed', 'cancelled') ORDER BY sequence, id" . $forUpdate);
             $techStmt->execute([$orderId]);
-            $techTaskId = (int)$techStmt->fetchColumn();
-            if ($techTaskId > 0) {
-                $pdo->prepare("UPDATE order_tasks SET status = 'ready_for_tech', updated_at = ? WHERE id = ?")
-                    ->execute([$now, $techTaskId]);
+            $techTaskIds = $techStmt->fetchAll(PDO::FETCH_COLUMN);
+            if (!empty($techTaskIds)) {
+                $pdo->prepare("UPDATE order_tasks SET status = 'ready_for_tech', updated_at = ? WHERE order_id = ? AND task_type IN ('oil_change', 'repair') AND status NOT IN ('completed', 'cancelled')")
+                    ->execute([$now, $orderId]);
                 $pdo->prepare("UPDATE orders SET status = 'waiting', repair_status = 'waiting_tech', bay_id = NULL WHERE id = ?")
                     ->execute([$orderId]);
             } else {
@@ -1747,8 +1764,8 @@ class BayManager {
 
         foreach ($tasks as $t) {
             if (in_array(strtolower((string)($t['status'] ?? '')), ['completed', 'cancelled'], true)) continue;
-            if ($t['task_type'] === 'oil_change') {
-                $oilTask = $t;
+            if (self::isTechnicalTaskType((string)$t['task_type'])) {
+                if (!$oilTask) $oilTask = $t;
                 if ($t['status'] === 'in_progress') $oilInProgress = true;
             } elseif ($t['task_type'] === 'wash') {
                 $washTask = $t;
@@ -1833,7 +1850,7 @@ class BayManager {
         // Lift First — Wash Second: Gate wash bays against incomplete mechanical prerequisite if not unstarted
         if ($isWashBay && !$isMixedUnstarted) {
             foreach ($tasks as $t) {
-                if ($t['task_type'] === 'oil_change' && !in_array(strtolower((string)($t['status'] ?? '')), ['completed', 'cancelled'], true)) {
+                if (self::isTechnicalTaskType((string)$t['task_type']) && !in_array(strtolower((string)($t['status'] ?? '')), ['completed', 'cancelled'], true)) {
                     return [
                         'success' => false,
                         'error' => 'PREREQUISITE_STEP_INCOMPLETE',
@@ -2461,8 +2478,12 @@ class BayManager {
             $estMins = (int)($order['estimated_duration_minutes'] ?? 0);
             if ($estMins <= 0) {
                 require_once __DIR__ . '/SmartQueueEngine.php';
-                $estData = SmartQueueEngine::calculateEstimatedDuration($pdo, [], $order['vehicle_type'] ?? 'small_car', $userId);
-                $estMins = $estData['total_estimated_minutes'];
+                $bayArea = ($bay && ($bay['bay_type'] ?? '') === 'oil_change') ? 'technician' : 'wash';
+                $estMins = SmartQueueEngine::calculateOrderBayDuration($pdo, $orderId, $bayArea);
+                if ($estMins <= 0) {
+                    $estData = SmartQueueEngine::calculateEstimatedDuration($pdo, [], $order['vehicle_type'] ?? 'small_car', $userId);
+                    $estMins = $estData['total_estimated_minutes'];
+                }
             }
 
             $pdo->prepare("UPDATE orders SET actual_duration_minutes = ? WHERE id = ?")->execute([$actualMins, $orderId]);
@@ -3190,93 +3211,133 @@ class BayManager {
             $bayId = 4; // Default Bay 4 is technical hoist bay
         }
 
-        // 1. Fetch bay
-        $bayStmt = $pdo->prepare("SELECT * FROM bays WHERE id = ?");
-        $bayStmt->execute([$bayId]);
-        $bay = $bayStmt->fetch(PDO::FETCH_ASSOC);
-
-        if (!$bay) {
-            return ['success' => false, 'error' => 'BAY_NOT_FOUND', 'message' => 'Bay not found'];
+        require_once __DIR__ . '/OrderGate.php';
+        $startedTx = !$pdo->inTransaction();
+        if ($startedTx) {
+            $pdo->beginTransaction();
         }
 
-        if ((int)$bay['is_active'] !== 1) {
-            return ['success' => false, 'error' => 'BAY_INACTIVE', 'message' => 'Bay is currently inactive'];
-        }
+        try {
+            self::lockCarPlacementState($pdo);
 
-        if ($bay['status'] === 'busy' && !empty($bay['current_order_id']) && (int)$bay['current_order_id'] !== $orderId) {
-            return ['success' => false, 'error' => 'BAY_ALREADY_TAKEN', 'message' => "Bay {$bay['bay_name']} is currently occupied by another vehicle"];
-        }
+            // 1. Fetch bay
+            $bayStmt = $pdo->prepare("SELECT * FROM bays WHERE id = ?");
+            $bayStmt->execute([$bayId]);
+            $bay = $bayStmt->fetch(PDO::FETCH_ASSOC);
 
-        // 2. Fetch order
-        $ordStmt = $pdo->prepare("SELECT * FROM orders WHERE id = ?");
-        $ordStmt->execute([$orderId]);
-        $order = $ordStmt->fetch(PDO::FETCH_ASSOC);
-
-        if (!$order) {
-            return ['success' => false, 'error' => 'ORDER_NOT_FOUND', 'message' => 'Order not found'];
-        }
-
-        if (in_array($order['status'], ['finished', 'cancelled'], true)) {
-            return ['success' => false, 'error' => 'INVALID_ORDER_STATUS', 'message' => "Order is already {$order['status']}"];
-        }
-
-        $now = date('Y-m-d H:i:s');
-
-        // 3. Update bay to busy
-        $pdo->prepare("
-            UPDATE bays 
-            SET status = 'busy', current_order_id = ?, occupied_at = COALESCE(occupied_at, ?), updated_at = ? 
-            WHERE id = ?
-        ")->execute([$orderId, $now, $now, $bayId]);
-
-        // 4. Update order to in-service on hoist
-        $pdo->prepare("
-            UPDATE orders 
-            SET bay_id = ?, status = 'waiting', repair_status = 'working', started_at = COALESCE(started_at, ?) 
-            WHERE id = ?
-        ")->execute([$bayId, $now, $orderId]);
-
-        // 5. Update child tasks: Set oil_change task to in_progress
-        $pdo->prepare("
-            UPDATE order_tasks 
-            SET status = 'in_progress', bay_id = ?, assigned_user_id = ?, started_at = COALESCE(started_at, ?), updated_at = ? 
-            WHERE order_id = ? AND task_type = 'oil_change'
-        ")->execute([$bayId, $userId, $now, $now, $orderId]);
-
-        // 6. Assign mechanic to order_mechanics
-        if ($userId > 0) {
-            $chkOm = $pdo->prepare("SELECT COUNT(*) FROM order_mechanics WHERE order_id = ? AND mechanic_id = ?");
-            $chkOm->execute([$orderId, $userId]);
-            if (((int)$chkOm->fetchColumn()) === 0) {
-                $pdo->prepare("INSERT INTO order_mechanics (order_id, mechanic_id, commission_usd) VALUES (?, ?, 0.00)")
-                    ->execute([$orderId, $userId]);
+            if (!$bay) {
+                if ($startedTx && $pdo->inTransaction()) $pdo->rollBack();
+                return ['success' => false, 'error' => 'BAY_NOT_FOUND', 'message' => 'Bay not found'];
             }
+
+            if ((int)$bay['is_active'] !== 1) {
+                if ($startedTx && $pdo->inTransaction()) $pdo->rollBack();
+                return ['success' => false, 'error' => 'BAY_INACTIVE', 'message' => 'Bay is currently inactive'];
+            }
+
+            if ($bay['status'] === 'busy' && !empty($bay['current_order_id']) && (int)$bay['current_order_id'] !== $orderId) {
+                if ($startedTx && $pdo->inTransaction()) $pdo->rollBack();
+                return ['success' => false, 'error' => 'BAY_ALREADY_TAKEN', 'message' => "Bay {$bay['bay_name']} is currently occupied by another vehicle"];
+            }
+
+            // 2. Fetch order & enforce payment/e-receipt admissibility gate
+            $ordStmt = $pdo->prepare("SELECT * FROM orders WHERE id = ?");
+            $ordStmt->execute([$orderId]);
+            $order = $ordStmt->fetch(PDO::FETCH_ASSOC);
+
+            if (!$order) {
+                if ($startedTx && $pdo->inTransaction()) $pdo->rollBack();
+                return ['success' => false, 'error' => 'ORDER_NOT_FOUND', 'message' => 'Order not found'];
+            }
+
+            if (in_array($order['status'], ['finished', 'cancelled'], true)) {
+                if ($startedTx && $pdo->inTransaction()) $pdo->rollBack();
+                return ['success' => false, 'error' => 'INVALID_ORDER_STATUS', 'message' => "Order is already {$order['status']}"];
+            }
+
+            OrderGate::assertServiceAdmissible($pdo, $orderId);
+
+            if (!empty($order['bay_id']) && (int)$order['bay_id'] !== $bayId && ($order['status'] ?? '') === 'washing') {
+                if ($startedTx && $pdo->inTransaction()) $pdo->rollBack();
+                return ['success' => false, 'error' => 'CAR_STILL_IN_WASH_BAY', 'message' => 'Vehicle is still in a Wash Bay. Complete handover before receiving on the hoist.'];
+            }
+
+            $now = date('Y-m-d H:i:s');
+
+            // 3. Atomically claim bay
+            $claimStmt = $pdo->prepare("
+                UPDATE bays 
+                SET status = 'busy', current_order_id = ?, occupied_at = COALESCE(occupied_at, ?), updated_at = ? 
+                WHERE id = ? AND (status != 'busy' OR current_order_id IS NULL OR current_order_id = ?)
+            ");
+            $claimStmt->execute([$orderId, $now, $now, $bayId, $orderId]);
+            if ($claimStmt->rowCount() === 0) {
+                if ($startedTx && $pdo->inTransaction()) $pdo->rollBack();
+                return ['success' => false, 'error' => 'BAY_ALREADY_TAKEN', 'message' => "Bay {$bay['bay_name']} is currently occupied by another vehicle"];
+            }
+
+            // 4. Update order to in-service on hoist
+            $pdo->prepare("
+                UPDATE orders 
+                SET bay_id = ?, status = 'waiting', repair_status = 'working', started_at = COALESCE(started_at, ?) 
+                WHERE id = ?
+            ")->execute([$bayId, $now, $orderId]);
+
+            // 5. Update child tasks: Set active technician tasks to in_progress
+            $pdo->prepare("
+                UPDATE order_tasks 
+                SET status = 'in_progress', bay_id = ?, assigned_user_id = ?, started_at = COALESCE(started_at, ?), updated_at = ? 
+                WHERE order_id = ? AND task_type IN ('oil_change', 'repair') AND status NOT IN ('completed', 'cancelled')
+            ")->execute([$bayId, $userId, $now, $now, $orderId]);
+
+            // 6. Assign mechanic to order_mechanics
+            if ($userId > 0) {
+                $chkOm = $pdo->prepare("SELECT COUNT(*) FROM order_mechanics WHERE order_id = ? AND mechanic_id = ?");
+                $chkOm->execute([$orderId, $userId]);
+                if (((int)$chkOm->fetchColumn()) === 0) {
+                    $pdo->prepare("INSERT INTO order_mechanics (order_id, mechanic_id, commission_usd) VALUES (?, ?, 0.00)")
+                        ->execute([$orderId, $userId]);
+                }
+            }
+
+            // 7. Ensure inspection checklist initialized
+            if (class_exists('TechnicalManager')) {
+                TechnicalManager::ensureJobOrder($pdo, $orderId, $userId, $userName);
+            }
+
+            // 8. Bay history audit
+            $details = "Mechanic {$userName} ({$userRole}) pulled vehicle {$order['plate_number']} onto hoist in {$bay['bay_name']}. Technical job started.";
+            $pdo->prepare("
+                INSERT INTO bay_history (order_id, bay_id, bay_name, plate_number, action, performed_by, performed_by_name, performed_by_role, details, created_at)
+                VALUES (?, ?, ?, ?, 'received_into_tech_bay', ?, ?, ?, ?, ?)
+            ")->execute([
+                $orderId, $bayId, $bay['bay_name'], $order['plate_number'],
+                $userId, $userName, $userRole, $details, $now
+            ]);
+
+            if ($startedTx && $pdo->inTransaction()) {
+                $pdo->commit();
+            }
+
+            return [
+                'success' => true,
+                'message' => "Vehicle {$order['plate_number']} received onto {$bay['bay_name']} hoist.",
+                'bay_id' => $bayId,
+                'bay_name' => $bay['bay_name'],
+                'order_id' => $orderId,
+                'plate_number' => $order['plate_number'],
+                'status' => 'busy'
+            ];
+        } catch (Throwable $e) {
+            if ($startedTx && $pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            return [
+                'success' => false,
+                'error' => 'RECEIVE_FAILED',
+                'message' => $e->getMessage()
+            ];
         }
-
-        // 7. Ensure inspection checklist initialized
-        if (class_exists('TechnicalManager')) {
-            TechnicalManager::ensureJobOrder($pdo, $orderId, $userId, $userName);
-        }
-
-        // 8. Bay history audit
-        $details = "Mechanic {$userName} ({$userRole}) pulled vehicle {$order['plate_number']} onto hoist in {$bay['bay_name']}. Technical job started.";
-        $pdo->prepare("
-            INSERT INTO bay_history (order_id, bay_id, bay_name, plate_number, action, performed_by, performed_by_name, performed_by_role, details, created_at)
-            VALUES (?, ?, ?, ?, 'received_into_tech_bay', ?, ?, ?, ?, ?)
-        ")->execute([
-            $orderId, $bayId, $bay['bay_name'], $order['plate_number'],
-            $userId, $userName, $userRole, $details, $now
-        ]);
-
-        return [
-            'success' => true,
-            'message' => "Vehicle {$order['plate_number']} received onto {$bay['bay_name']} hoist.",
-            'bay_id' => $bayId,
-            'bay_name' => $bay['bay_name'],
-            'order_id' => $orderId,
-            'plate_number' => $order['plate_number'],
-            'status' => 'busy'
-        ];
     }
 
     /**

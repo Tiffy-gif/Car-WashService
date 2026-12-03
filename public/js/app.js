@@ -805,21 +805,23 @@ document.addEventListener('DOMContentLoaded', () => {
             const icon = iconMap[n.category] || '<i class="fa-solid fa-bell text-primary"></i>';
             const title = (currentLang === 'km' && n.title_km) ? n.title_km : n.title_en;
             const msg = (currentLang === 'km' && n.message_km) ? n.message_km : n.message_en;
-            const safeUrl = (n.link_url || '').replace(/"/g, '&quot;');
+            const safeId = parseInt(n.id, 10) || 0;
+            const rawUrl = String(n.link_url || '').trim();
+            const safeLinkAttr = (/^(\/(?!\/)|index\.php|https?:\/\/)/i.test(rawUrl)) ? escapeHtml(rawUrl) : '';
             
-            let timeStr = n.created_at;
+            let timeStr = String(n.created_at || '');
             try {
-                const d = new Date(n.created_at.replace(/-/g, '/'));
+                const d = new Date(timeStr.replace(/-/g, '/'));
                 timeStr = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
             } catch(e) {}
 
             html += `
-                <div class="notif-item ${isUnread ? 'unread' : ''}" onclick="handleNotifClick(event, ${n.id}, '${safeUrl}')">
+                <div class="notif-item ${isUnread ? 'unread' : ''}" data-notif-id="${safeId}" data-link-url="${safeLinkAttr}" onclick="handleNotifClick(event, parseInt(this.dataset.notifId || '0', 10), this.dataset.linkUrl || '')">
                     <div class="notif-item-icon">${icon}</div>
                     <div class="notif-item-content">
                         <div class="notif-item-title">${escapeHtml(title)}</div>
                         <div class="notif-item-msg">${escapeHtml(msg)}</div>
-                        <div class="notif-item-time">${timeStr}</div>
+                        <div class="notif-item-time">${escapeHtml(timeStr)}</div>
                     </div>
                 </div>`;
         });
@@ -900,7 +902,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const isWasher = url.includes('view=washer_jobs');
         const isTech = url.includes('view=mechanic_jobs');
         const isBays = url.includes('view=bays_queue');
-        const isWarehouse = url.includes('view=oil_care');
+        const isWarehouse = ['view=oil_care', 'view=products', 'view=product_catalog', 'view=stock_manage', 'view=low_stock'].some(v => url.includes(v));
 
         const hasActiveModal = !!document.querySelector('.modal.active, .modal[style*="display: flex"], .modal[style*="display: block"]');
         const isTyping = document.activeElement && ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName);

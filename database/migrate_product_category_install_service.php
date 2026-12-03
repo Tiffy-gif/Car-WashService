@@ -28,13 +28,19 @@ function migrateProductCategoryInstallService(): bool {
 
     // Keep the standard oil-change installation service available to POS and
     // technician workflows, even on databases created before the service seed.
-    $oilServiceStmt = $pdo->query("SELECT id FROM services WHERE LOWER(name_en) LIKE '%oil%change%' ORDER BY id ASC LIMIT 1");
-    $oilServiceId = (int)($oilServiceStmt->fetchColumn() ?: 0);
+    $repairCatId = (int)($pdo->query("SELECT id FROM categories WHERE type = 'service' AND code = 'repair' LIMIT 1")->fetchColumn() ?: 0);
+    $oilServiceStmt = $pdo->query("SELECT id, category, category_id FROM services WHERE LOWER(name_en) LIKE '%oil%change%' ORDER BY id ASC LIMIT 1");
+    $oilServiceRow = $oilServiceStmt->fetch(PDO::FETCH_ASSOC);
+    $oilServiceId = (int)($oilServiceRow['id'] ?? 0);
     if ($oilServiceId > 0) {
-        $pdo->prepare("UPDATE services SET is_active = 1 WHERE id = ?")->execute([$oilServiceId]);
+        if ($repairCatId > 0 && empty($oilServiceRow['category_id']) && in_array($oilServiceRow['category'] ?? '', ['maintenance', 'repair', ''], true)) {
+            $pdo->prepare("UPDATE services SET is_active = 1, category = 'repair', category_id = ? WHERE id = ?")->execute([$repairCatId, $oilServiceId]);
+        } else {
+            $pdo->prepare("UPDATE services SET is_active = 1 WHERE id = ?")->execute([$oilServiceId]);
+        }
     } else {
-        $pdo->prepare("INSERT INTO services (name_en, name_km, category, description, icon, is_active) VALUES (?, ?, 'maintenance', ?, 'fa-oil-can', 1)")
-            ->execute(['Oil Change', 'Oil Change', 'Oil and filter installation by a technician']);
+        $pdo->prepare("INSERT INTO services (name_en, name_km, category, category_id, description, icon, is_active) VALUES (?, ?, 'repair', ?, ?, 'fa-oil-can', 1)")
+            ->execute(['Oil Change', 'Oil Change', $repairCatId > 0 ? $repairCatId : null, 'Oil and filter installation by a technician']);
         $oilServiceId = (int)$pdo->lastInsertId();
     }
 

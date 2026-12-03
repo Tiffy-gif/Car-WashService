@@ -190,7 +190,7 @@ $jobsStmt = $pdo->query("
       AND (
           o.bay_id IN (SELECT id FROM bays WHERE bay_type = 'oil_change')
           OR o.repair_status IN ('waiting_tech', 'working')
-          OR o.id IN (SELECT DISTINCT order_id FROM order_tasks WHERE task_type = 'oil_change' AND status IN ('in_progress', 'waiting', 'pending_prereq', 'ready_for_tech'))
+          OR o.id IN (SELECT DISTINCT order_id FROM order_tasks WHERE task_type IN ('oil_change', 'repair') AND status IN ('in_progress', 'waiting', 'pending_prereq', 'ready_for_tech'))
       )
     GROUP BY o.id
     ORDER BY CASE COALESCE(o.repair_status, o.status)

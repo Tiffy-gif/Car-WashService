@@ -66,13 +66,13 @@ Options -Indexes -MultiViews
     # Block any path component starting with a dot (.git, .env, .cache, etc.)
     RewriteRule (^|/)\. - [F,L,NC]
 
-    # Block internal folders and analysis artifacts
-    RewriteRule ^(config|core|database|storage|tests|scratch|docs|bin|scripts|graphify-out)/ - [F,L,NC]
+    # Block internal folders, direct template execution, and analysis artifacts
+    RewriteRule ^(views|config|core|database|storage|tests|scratch|docs|bin|scripts|graphify-out)/ - [F,L,NC]
 </IfModule>
 
 # Fallback directory protection (when mod_rewrite is disabled)
 RedirectMatch 403 (^|/)\.
-RedirectMatch 403 ^/(config|core|database|storage|tests|scratch|docs|bin|scripts|graphify-out)(/.*)?$
+RedirectMatch 403 ^/(views|config|core|database|storage|tests|scratch|docs|bin|scripts|graphify-out)(/.*)?$
 
 
 # 6. Security Headers (Safe Cookies, Clickjacking, MIME, CSP)

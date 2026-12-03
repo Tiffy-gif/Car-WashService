@@ -62,11 +62,11 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST' && !isset($csrfError)) {
         $mime = finfo_file($finfo, $_FILES[$fileKey]['tmp_name']);
         finfo_close($finfo);
 
-        $allowedMimes = ['image/jpeg', 'image/png', 'image/webp', 'image/svg+xml'];
+        $allowedMimes = ['image/jpeg', 'image/png', 'image/webp'];
         if (!in_array($mime, $allowedMimes, true)) {
             return [
                 'path' => null,
-                'error' => "Unsupported file type ({$mime}). Only real PNG, JPG, WebP, and clean SVG image files are allowed."
+                'error' => "Unsupported file type ({$mime}). Only real PNG, JPG, and WebP image files are allowed."
             ];
         }
 
@@ -75,46 +75,7 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST' && !isset($csrfError)) {
             @mkdir($targetDir, 0755, true);
         }
 
-        // 1. If SVG: sanitize XML content thoroughly
-        if ($mime === 'image/svg+xml') {
-            $content = (string)file_get_contents($_FILES[$fileKey]['tmp_name']);
-            
-            // Check for XML Entity or DOCTYPE attacks
-            if (stripos($content, '<!ENTITY') !== false || stripos($content, '<!DOCTYPE') !== false) {
-                return [
-                    'path' => null,
-                    'error' => "The uploaded SVG contains disallowed XML entity declarations or doctype references."
-                ];
-            }
-
-            // Must contain an <svg tag
-            if (!preg_match('/<svg\b[^>]*>/i', $content)) {
-                return [
-                    'path' => null,
-                    'error' => "The uploaded file is not a valid SVG vector graphic."
-                ];
-            }
-
-            // Remove any <script> tags and contents
-            $clean = preg_replace('/<script\b[^>]*>(.*?)<\/script>/is', '', $content);
-            // Remove <foreignObject>
-            $clean = preg_replace('/<foreignObject\b[^>]*>(.*?)<\/foreignObject>/is', '', $clean);
-            // Remove on* event handlers (e.g. onload, onerror, onclick)
-            $clean = preg_replace('/\s+on[a-z]+\s*=\s*(["\']).*?\1/i', '', $clean);
-            $clean = preg_replace('/\s+on[a-z]+\s*=\s*[^ >]+/i', '', $clean);
-            // Remove javascript: pseudo-protocols
-            $clean = preg_replace('/(href|xlink:href)\s*=\s*(["\'])\s*javascript:[^"\']*\2/i', '', $clean);
-
-            $filename = $prefix . '_' . time() . '_' . bin2hex(random_bytes(4)) . '.svg';
-            $targetPath = $targetDir . '/' . $filename;
-            if (file_put_contents($targetPath, $clean) !== false) {
-                return ['path' => 'public/uploads/' . $filename, 'error' => null];
-            } else {
-                return ['path' => null, 'error' => "Could not save the sanitized SVG file to storage."];
-            }
-        }
-
-        // 2. If raster image (PNG, JPG, WebP): verify with getimagesize
+        // Verify raster image (PNG, JPG, WebP) with getimagesize
         $imgInfo = @getimagesize($_FILES[$fileKey]['tmp_name']);
         if ($imgInfo === false) {
             return [
@@ -1123,11 +1084,11 @@ require_once dirname(__DIR__) . '/layouts/header.php';
                                     Click to upload or drop a file here
                                 </div>
                                 <div style="font-size: 12px; color: #94a3b8; margin-top: 4px;">
-                                    PNG, JPG, WebP or SVG. Best at 50–80px tall. A live preview appears here once chosen.
+                                    PNG, JPG, or WebP (Max 2 MB). Best at 50–80px tall. A live preview appears here once chosen.
                                 </div>
                             </div>
                         </div>
-                        <input type="file" name="shop_logo_file" id="shopLogoFileInput" accept="image/png,image/jpeg,image/webp,image/svg+xml" style="display: none;" onchange="handleLogoSelect(this)">
+                        <input type="file" name="shop_logo_file" id="shopLogoFileInput" accept="image/png,image/jpeg,image/webp" style="display: none;" onchange="handleLogoSelect(this)">
                         <?php if (!empty($settings['shop_logo'])): ?>
                             <div style="margin-top: 8px;">
                                 <label style="font-size: 12px; color: #ef4444; cursor: pointer; display: inline-flex; align-items: center; gap: 6px;">
@@ -4472,6 +4433,17 @@ function setupReceiptLiveSync() {
 function handleLogoSelect(input) {
     if (!input.files || !input.files[0]) return;
     const file = input.files[0];
+    const allowedTypes = ['image/png', 'image/jpeg', 'image/webp'];
+    if (!allowedTypes.includes(file.type)) {
+        alert('Only PNG, JPG, and WebP images are allowed.');
+        input.value = '';
+        return;
+    }
+    if (file.size > 2 * 1024 * 1024) {
+        alert('Image must be 2.0 MB or smaller.');
+        input.value = '';
+        return;
+    }
     const reader = new FileReader();
     reader.onload = function(e) {
         const thumbImg = document.getElementById('shopLogoThumbImg');

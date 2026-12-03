@@ -7,6 +7,7 @@ require_once dirname(__DIR__, 2) . '/core/Auth.php';
 require_once dirname(__DIR__, 2) . '/core/Language.php';
 require_once dirname(__DIR__, 2) . '/core/Helpers.php';
 require_once dirname(__DIR__, 2) . '/core/ImageStorage.php';
+require_once dirname(__DIR__, 2) . '/core/InstallServiceManager.php';
 
 Auth::requirePermission('services.list');
 $pageTitle = __('nav_services');
@@ -40,7 +41,7 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST' && !isset($csrfError)) {
         $categoryId  = !empty($_POST['category_id']) ? (int)$_POST['category_id'] : null;
         $category    = trim($_POST['category'] ?? '');
         $isActive    = isset($_POST['is_active']) ? 1 : 0;
-        $baseDuration = max(1, (int)($_POST['base_duration_minutes'] ?? 15));
+        $baseDuration = max(1, (int)($_POST['time_small_car'] ?? $_POST['base_duration_minutes'] ?? 15));
         $removeImage = (($_POST['remove_image'] ?? '0') === '1');
         $partRows = [];
         $postedPartIds = $_POST['part_product_id'] ?? [];
@@ -50,7 +51,7 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST' && !isset($csrfError)) {
         foreach ((array)$postedPartIds as $rowIndex => $postedProductId) {
             $productId = (int)$postedProductId;
             if ($productId <= 0) continue;
-            $productCheck = $pdo->prepare("SELECT id FROM products WHERE id = ? AND is_active = 1 AND category IN ('spare_part', 'engine_oil', 'oil_filter', 'parts')");
+            $productCheck = $pdo->prepare("SELECT id FROM products WHERE id = ? AND is_active = 1");
             $productCheck->execute([$productId]);
             if (!$productCheck->fetchColumn()) {
                 $partsValidationError = 'Choose an active stock part for every service part link.';
@@ -134,6 +135,9 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST' && !isset($csrfError)) {
             }
 
             if (!$uploadFailed) {
+                $ownsTx = !$pdo->inTransaction();
+                if ($ownsTx) $pdo->beginTransaction();
+                try {
                 if ($serviceId) {
                     // Fetch existing image paths to clean up if replaced or removed
                     $curr = $pdo->prepare("SELECT image_path, thumb_path FROM services WHERE id = ?");
@@ -192,8 +196,14 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST' && !isset($csrfError)) {
                 }
 
                 audit_log('PRICE_CHANGE', "Updated price matrix for service '{$nameEn}' (Service #{$serviceId})", 'service', (string)$serviceId);
+                if ($ownsTx) $pdo->commit();
 
                 $message = 'Service and tiered pricing saved successfully!';
+                } catch (Throwable $saveErr) {
+                    if ($ownsTx && $pdo->inTransaction()) $pdo->rollBack();
+                    $message = 'Failed to save service changes: ' . $saveErr->getMessage();
+                    $messageType = 'danger';
+                }
             }
         }
         }
@@ -209,6 +219,7 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST' && !isset($csrfError)) {
             $newActive = isset($_POST['is_active']) ? (int)$_POST['is_active'] : 0;
             if ($serviceId > 0) {
                 $pdo->prepare("UPDATE services SET is_active = ? WHERE id = ?")->execute([$newActive, $serviceId]);
+                audit_log('SERVICE_STATUS_CHANGED', ($newActive === 1 ? 'Reactivated' : 'Deactivated') . " service #{$serviceId}", 'service', (string)$serviceId);
                 $message = ($newActive === 1) ? 'Service reactivated successfully!' : 'Service deactivated successfully! Historical orders stay safe.';
             }
         }
@@ -251,7 +262,7 @@ $prices = [];
 while ($row = $pricesStmt->fetch()) {
     $prices[$row['service_id']][$row['vehicle_type']] = $row;
 }
-$servicePartProducts = $pdo->query("SELECT id, name_en, category, unit, stock_qty, COALESCE(min_stock_alert, 5) AS min_stock_alert FROM products WHERE is_active = 1 AND category IN ('spare_part', 'engine_oil', 'oil_filter', 'parts') ORDER BY name_en ASC")->fetchAll(PDO::FETCH_ASSOC);
+$servicePartProducts = $pdo->query("SELECT id, name_en, category, unit, stock_qty, COALESCE(min_stock_alert, 5) AS min_stock_alert FROM products WHERE is_active = 1 ORDER BY name_en ASC")->fetchAll(PDO::FETCH_ASSOC);
 $servicePartRequirements = [];
 $servicePartsStmt = $pdo->query("SELECT service_id, product_id, vehicle_type, usual_qty FROM service_part_requirements ORDER BY id ASC");
 while ($row = $servicePartsStmt->fetch(PDO::FETCH_ASSOC)) {
@@ -280,14 +291,24 @@ include dirname(__DIR__) . '/layouts/header.php';
     <?php endif; ?>
 </div>
 
-<!-- Search and category filter replace the category tabs. -->
+<!-- Search, work area, status, and category filter replace the category tabs. -->
 <div class="table-toolbar">
-    <input type="search" id="serviceSearch" class="form-input" placeholder="Search services..." style="max-width:360px;">
-    <select id="serviceCategoryFilter" class="form-input" style="width:auto;min-width:210px;" aria-label="Filter services by category" onchange="changeServiceCategory(this.value)">
+    <input type="search" id="serviceSearch" class="form-input" placeholder="Search services..." style="max-width:300px;">
+    <select id="serviceCategoryFilter" class="form-input" style="width:auto;min-width:200px;" aria-label="Filter services by category" onchange="changeServiceCategory(this.value)">
         <option value="all" <?= $catFilter === 'all' ? 'selected' : '' ?>>All service categories</option>
         <?php foreach ($serviceCategories as $sc): ?>
             <option value="<?= htmlspecialchars($sc['code'], ENT_QUOTES, 'UTF-8') ?>" <?= ($catFilter === $sc['code'] || $catFilter === (string)$sc['id']) ? 'selected' : '' ?>><?= htmlspecialchars((Language::current() === 'km') ? $sc['name_km'] : $sc['name_en']) ?></option>
         <?php endforeach; ?>
+    </select>
+    <select id="serviceWorkAreaFilter" class="form-input" style="width:auto;min-width:165px;" aria-label="Filter services by work area">
+        <option value="all">All work areas</option>
+        <option value="wash">Wash Bay</option>
+        <option value="technician">Technician Bay</option>
+    </select>
+    <select id="serviceStatusFilter" class="form-input" style="width:auto;min-width:130px;" aria-label="Filter services by status">
+        <option value="all">All statuses</option>
+        <option value="active">Active</option>
+        <option value="inactive">Inactive</option>
     </select>
 </div>
 
@@ -319,8 +340,13 @@ include dirname(__DIR__) . '/layouts/header.php';
                     $catColor = $catObj['color'] ?? '#0284c7';
                     $catIcon  = $catObj['icon'] ?? 'fa-shower';
                     $catName  = $catObj ? ((Language::current() === 'km') ? $catObj['name_km'] : $catObj['name_en']) : ucfirst($s['category'] ?? 'Wash');
+                    $serviceWorkArea = InstallServiceManager::classifyServiceWorkArea([
+                        'category' => $s['category'] ?? '',
+                        'work_area' => $catObj['work_area'] ?? '',
+                        'name_en' => $s['name_en'] ?? '',
+                    ]);
                 ?>
-                <tr class="service-row" data-service-search="<?= htmlspecialchars(mb_strtolower($s['name_en'] . ' ' . ($s['name_km'] ?? '') . ' ' . $catName, 'UTF-8'), ENT_QUOTES, 'UTF-8') ?>">
+                <tr class="service-row" data-service-search="<?= htmlspecialchars(mb_strtolower($s['name_en'] . ' ' . ($s['name_km'] ?? '') . ' ' . $catName, 'UTF-8'), ENT_QUOTES, 'UTF-8') ?>" data-work-area="<?= htmlspecialchars($serviceWorkArea, ENT_QUOTES, 'UTF-8') ?>" data-status="<?= !empty($s['is_active']) ? 'active' : 'inactive' ?>">
                     <td>
                         <div style="display: flex; align-items: center; gap: 12px;">
                             <?php 
@@ -333,13 +359,15 @@ include dirname(__DIR__) . '/layouts/header.php';
                                 </div>
                             <?php endif; ?>
                             <div>
-                                <div style="display: flex; align-items: center; gap: 6px;">
+                                <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
                                     <span style="font-weight: 700; font-size: 14.5px; color: var(--text-main);">
                                         <?= htmlspecialchars((Language::current() === 'km') ? $s['name_km'] : $s['name_en']) ?>
                                     </span>
-                                    <span class="badge" style="font-size: 10px; background: <?= htmlspecialchars($catColor) ?>18; color: <?= htmlspecialchars($catColor) ?>; border: 1px solid <?= htmlspecialchars($catColor) ?>35;">
-                                        <i class="fa-solid <?= htmlspecialchars($catIcon) ?> mr-1"></i> <?= htmlspecialchars($catName) ?>
-                                    </span>
+                                    <?php if ($serviceWorkArea === 'technician'): ?>
+                                        <span class="badge" style="font-size: 10px; background: #fff7ed; color: #c2410c; border: 1px solid #fed7aa;"><i class="fa-solid fa-wrench mr-1"></i> Technician</span>
+                                    <?php else: ?>
+                                        <span class="badge" style="font-size: 10px; background: #eff6ff; color: #0369a1; border: 1px solid #bae6fd;"><i class="fa-solid fa-soap mr-1"></i> Wash</span>
+                                    <?php endif; ?>
                                 </div>
                                 <div class="text-xs text-muted">
                                     <?= htmlspecialchars((Language::current() === 'km') ? $s['name_en'] : $s['name_km']) ?>
@@ -505,9 +533,9 @@ include dirname(__DIR__) . '/layouts/header.php';
 
                 <div class="grid grid-cols-2" style="gap: 16px; margin-bottom: 12px;">
                     <div class="form-group" style="margin-bottom: 0;">
-                        <label class="form-label"><i class="fa-regular fa-clock mr-1" style="color: var(--primary);"></i> Base Duration (minutes) *</label>
-                        <input type="number" name="base_duration_minutes" id="base_duration_minutes" class="form-input" min="1" max="600" value="15" required>
-                        <span class="text-xs text-muted">Standard benchmark for Sedan (1.0x). Size multipliers scale from this.</span>
+                        <label class="form-label"><i class="fa-regular fa-clock mr-1" style="color: var(--primary);"></i> Base Time (Small Car, min)</label>
+                        <input type="number" name="base_duration_minutes" id="base_duration_minutes" class="form-input" min="1" max="600" value="30" readonly style="background: var(--bg-subtle);">
+                        <span class="text-xs text-muted">Auto-synced with Small Car time. Washers &amp; technicians use the per-vehicle times below.</span>
                     </div>
                     <div class="form-group" style="margin-bottom: 0; display: flex; flex-direction: column; justify-content: flex-end; padding-bottom: 8px;">
                         <label style="display: flex; align-items: center; gap: 8px; cursor: pointer;">
@@ -599,7 +627,7 @@ include dirname(__DIR__) . '/layouts/header.php';
                             </div>
                             <div>
                                 <label class="text-xs text-muted">Time (min)</label>
-                                <input type="number" name="time_small_car" id="time_small_car" class="form-input" value="30" required>
+                                <input type="number" name="time_small_car" id="time_small_car" class="form-input" value="30" required oninput="syncBaseDurationFromSmallCar(this.value)">
                             </div>
                         </div>
                     </div>
@@ -655,20 +683,30 @@ function changeServiceCategory(category) {
 
 document.addEventListener('DOMContentLoaded', function () {
     const searchInput = document.getElementById('serviceSearch');
+    const areaFilter = document.getElementById('serviceWorkAreaFilter');
+    const statusFilter = document.getElementById('serviceStatusFilter');
     const rows = Array.from(document.querySelectorAll('.service-row'));
     const noResults = document.getElementById('serviceNoResults');
-    if (!searchInput) return;
 
-    searchInput.addEventListener('input', function () {
-        const query = this.value.trim().toLocaleLowerCase();
+    function applyServiceFilters() {
+        const query = (searchInput ? searchInput.value : '').trim().toLocaleLowerCase();
+        const area = areaFilter ? areaFilter.value : 'all';
+        const status = statusFilter ? statusFilter.value : 'all';
         let visibleCount = 0;
         rows.forEach(function (row) {
-            const matches = (row.dataset.serviceSearch || '').includes(query);
+            const matchesSearch = !query || (row.dataset.serviceSearch || '').includes(query);
+            const matchesArea = area === 'all' || (row.dataset.workArea || 'wash') === area;
+            const matchesStatus = status === 'all' || (row.dataset.status || 'active') === status;
+            const matches = matchesSearch && matchesArea && matchesStatus;
             row.style.display = matches ? '' : 'none';
             if (matches) visibleCount++;
         });
         if (noResults) noResults.style.display = visibleCount === 0 ? '' : 'none';
-    });
+    }
+
+    if (searchInput) searchInput.addEventListener('input', applyServiceFilters);
+    if (areaFilter) areaFilter.addEventListener('change', applyServiceFilters);
+    if (statusFilter) statusFilter.addEventListener('change', applyServiceFilters);
 });
 
 const serviceCategoriesList = <?= json_encode($serviceCategories, JSON_UNESCAPED_UNICODE) ?>;
@@ -966,6 +1004,14 @@ function setServicePartRequirements(parts = []) {
     else addServicePartRequirementRow();
 }
 
+function syncBaseDurationFromSmallCar(val) {
+    const baseInput = document.getElementById('base_duration_minutes');
+    if (baseInput) {
+        const mins = Math.max(1, parseInt(val || '30', 10) || 30);
+        baseInput.value = String(mins);
+    }
+}
+
 function openNewServiceModal() {
     document.getElementById('modalTitle').innerText = <?= json_encode(__('add_service')) ?>;
     document.getElementById('service_id').value = '';
@@ -987,7 +1033,7 @@ function openNewServiceModal() {
     selectCategoryChoice(defaultCat.code, defaultCat.id, defaultCatName, defaultCat.icon, defaultCat.color);
     selectIconChoice(defaultCat.icon || 'fa-shower');
     document.getElementById('is_active').checked = true;
-    document.getElementById('base_duration_minutes').value = '15';
+    document.getElementById('base_duration_minutes').value = '30';
     setServicePartRequirements([]);
 
     document.getElementById('price_motorbike').value = '1.50';
@@ -1048,6 +1094,7 @@ function editService(btn, prices) {
     document.getElementById('time_motorbike').value = m.estimated_minutes ?? '20';
     document.getElementById('price_small_car').value = sc.price_usd ?? '3.50';
     document.getElementById('time_small_car').value = sc.estimated_minutes ?? '30';
+    syncBaseDurationFromSmallCar(sc.estimated_minutes ?? '30');
     document.getElementById('price_suv_pickup').value = suv.price_usd ?? '5.00';
     document.getElementById('time_suv_pickup').value = suv.estimated_minutes ?? '40';
     document.getElementById('price_van_truck').value = van.price_usd ?? '7.00';

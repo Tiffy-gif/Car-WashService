@@ -90,17 +90,36 @@ class AuditLogger {
     }
 
     /**
-     * Extract client IP safely.
+     * Extract client IP safely without trusting spoofable forwarding headers
+     * unless REMOTE_ADDR matches an explicitly configured trusted proxy list.
      */
     public static function getClientIp(): string {
-        if (!empty($_SERVER['HTTP_CF_CONNECTING_IP'])) {
-            return (string)$_SERVER['HTTP_CF_CONNECTING_IP'];
+        $remoteAddr = trim((string)($_SERVER['REMOTE_ADDR'] ?? ''));
+        if ($remoteAddr === '' || filter_var($remoteAddr, FILTER_VALIDATE_IP) === false) {
+            $remoteAddr = '127.0.0.1';
         }
-        if (!empty($_SERVER['HTTP_X_FORWARDED_FOR'])) {
-            $ips = explode(',', (string)$_SERVER['HTTP_X_FORWARDED_FOR']);
-            return trim($ips[0]);
+
+        $trustedEnv = trim((string)(getenv('CARWASH_TRUSTED_PROXIES') ?: ''));
+        if ($trustedEnv !== '') {
+            $trustedProxies = array_filter(array_map('trim', explode(',', $trustedEnv)));
+            if (in_array($remoteAddr, $trustedProxies, true)) {
+                if (!empty($_SERVER['HTTP_CF_CONNECTING_IP'])) {
+                    $cfIp = trim((string)$_SERVER['HTTP_CF_CONNECTING_IP']);
+                    if (filter_var($cfIp, FILTER_VALIDATE_IP) !== false) {
+                        return $cfIp;
+                    }
+                }
+                if (!empty($_SERVER['HTTP_X_FORWARDED_FOR'])) {
+                    $ips = explode(',', (string)$_SERVER['HTTP_X_FORWARDED_FOR']);
+                    $fwdIp = trim((string)$ips[0]);
+                    if (filter_var($fwdIp, FILTER_VALIDATE_IP) !== false) {
+                        return $fwdIp;
+                    }
+                }
+            }
         }
-        return $_SERVER['REMOTE_ADDR'] ?? '127.0.0.1';
+
+        return $remoteAddr;
     }
 
     /**

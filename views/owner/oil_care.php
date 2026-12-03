@@ -182,11 +182,11 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST' && !isset($csrfError)) {
                         $stmt = $pdo->prepare("
                             UPDATE products SET 
                                 name_en = ?, name_km = ?, category = ?, category_id = ?, brand = ?, unit = ?,
-                                cost_price_usd = ?, price_usd = ?, price_khr = ?, stock_qty = ?, min_stock_alert = ?, install_service_id = ?,
+                                cost_price_usd = ?, price_usd = ?, price_khr = ?, min_stock_alert = ?, install_service_id = ?,
                                 image_path = ?, thumb_path = ?, image_updated_at = ?
                             WHERE id = ?
                         ");
-                        $stmt->execute([$nameEn, $nameKm, $category, $categoryId, $brand, $unit, $costPrice, $sellPrice, $priceKhr, $stockQty, $minAlert, $installServiceId, $newImagePath, $newThumbPath, $newImageUpdated, $pId]);
+                        $stmt->execute([$nameEn, $nameKm, $category, $categoryId, $brand, $unit, $costPrice, $sellPrice, $priceKhr, $minAlert, $installServiceId, $newImagePath, $newThumbPath, $newImageUpdated, $pId]);
                     } elseif ($removeImage) {
                         // User chose to remove existing image
                         if ($oldImg || $oldThumb) {
@@ -195,20 +195,20 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST' && !isset($csrfError)) {
                         $stmt = $pdo->prepare("
                             UPDATE products SET 
                                 name_en = ?, name_km = ?, category = ?, category_id = ?, brand = ?, unit = ?,
-                                cost_price_usd = ?, price_usd = ?, price_khr = ?, stock_qty = ?, min_stock_alert = ?, install_service_id = ?,
+                                cost_price_usd = ?, price_usd = ?, price_khr = ?, min_stock_alert = ?, install_service_id = ?,
                                 image_path = NULL, thumb_path = NULL, image_updated_at = ?
                             WHERE id = ?
                         ");
-                        $stmt->execute([$nameEn, $nameKm, $category, $categoryId, $brand, $unit, $costPrice, $sellPrice, $priceKhr, $stockQty, $minAlert, $installServiceId, date('Y-m-d H:i:s'), $pId]);
+                        $stmt->execute([$nameEn, $nameKm, $category, $categoryId, $brand, $unit, $costPrice, $sellPrice, $priceKhr, $minAlert, $installServiceId, date('Y-m-d H:i:s'), $pId]);
                     } else {
                         // Keep existing image
                         $stmt = $pdo->prepare("
                             UPDATE products SET 
                                 name_en = ?, name_km = ?, category = ?, category_id = ?, brand = ?, unit = ?,
-                                cost_price_usd = ?, price_usd = ?, price_khr = ?, stock_qty = ?, min_stock_alert = ?, install_service_id = ?
+                                cost_price_usd = ?, price_usd = ?, price_khr = ?, min_stock_alert = ?, install_service_id = ?
                             WHERE id = ?
                         ");
-                        $stmt->execute([$nameEn, $nameKm, $category, $categoryId, $brand, $unit, $costPrice, $sellPrice, $priceKhr, $stockQty, $minAlert, $installServiceId, $pId]);
+                        $stmt->execute([$nameEn, $nameKm, $category, $categoryId, $brand, $unit, $costPrice, $sellPrice, $priceKhr, $minAlert, $installServiceId, $pId]);
                     }
                     audit_log('PRICE_CHANGE', "Updated catalog details/price for product '{$nameEn}' (Selling Price: $" . number_format($sellPrice, 2) . ")", 'product', (string)$pId);
                     $message = "Product '{$nameEn}' updated successfully!";
@@ -229,27 +229,50 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST' && !isset($csrfError)) {
         }
     }
 
-    // 2. Quick Stock Adjustment (Records unique movement ID)
+    // 2. Quick Stock Adjustment (Supports single or bulk selected IDs with atomic ledger recording)
     elseif ($action === 'adjust_stock') {
         if (!Auth::can('oil_care.stock')) {
             $message = 'Permission denied: Cannot adjust product stock.';
             $messageType = 'danger';
         } else {
-            $pId = (int)($_POST['product_id'] ?? 0);
+            $rawIds = trim((string)($_POST['product_ids'] ?? ''));
+            $targetIds = $rawIds !== ''
+                ? array_values(array_unique(array_filter(array_map('intval', explode(',', $rawIds)), static fn(int $v): bool => $v > 0)))
+                : [];
+            $singleId = (int)($_POST['product_id'] ?? 0);
+            if (empty($targetIds) && $singleId > 0) {
+                $targetIds = [$singleId];
+            }
             $qtyChange = (int)($_POST['qty_change'] ?? 0);
-            if ($pId > 0 && $qtyChange != 0) {
-                $curP = $pdo->prepare("SELECT stock_qty, name_en FROM products WHERE id = ?");
-                $curP->execute([$pId]);
-                $pRow = $curP->fetch();
-                $prevQty = (float)($pRow['stock_qty'] ?? 0);
-                $newQty = max(0.0, $prevQty + $qtyChange);
-
-                $pdo->prepare("UPDATE products SET stock_qty = ? WHERE id = ?")->execute([$newQty, $pId]);
-                record_stock_movement($pdo, $pId, ($qtyChange > 0 ? 'in' : 'out'), (float)abs($qtyChange), $prevQty, $newQty, "Quick stock adjust", "Adjusted by " . (Auth::getUsername() ?? 'staff'));
-                audit_log('STOCK_ADJUSTMENT', "Adjusted stock for '{$pRow['name_en']}' by {$qtyChange} (From {$prevQty} to {$newQty})", 'product', (string)$pId);
-
-                $message = "Stock adjusted successfully!";
-                $activeTab = 'products';
+            if (!empty($targetIds) && $qtyChange != 0) {
+                $isMysql = (Database::getDriver() === 'mysql');
+                $startedTx = !$pdo->inTransaction();
+                if ($startedTx) $pdo->beginTransaction();
+                try {
+                    $curP = $pdo->prepare("SELECT stock_qty, name_en FROM products WHERE id = ?" . ($isMysql ? " FOR UPDATE" : ""));
+                    $updP = $pdo->prepare("UPDATE products SET stock_qty = ? WHERE id = ?");
+                    $adjustedCount = 0;
+                    foreach ($targetIds as $pId) {
+                        $curP->execute([$pId]);
+                        $pRow = $curP->fetch(PDO::FETCH_ASSOC);
+                        if (!$pRow) continue;
+                        $prevQty = (float)($pRow['stock_qty'] ?? 0);
+                        $newQty = max(0.0, $prevQty + $qtyChange);
+                        $updP->execute([$newQty, $pId]);
+                        record_stock_movement($pdo, $pId, ($qtyChange > 0 ? 'in' : 'out'), (float)abs($qtyChange), $prevQty, $newQty, "Quick stock adjust", "Adjusted by " . (Auth::getUsername() ?? 'staff'));
+                        audit_log('STOCK_ADJUSTMENT', "Adjusted stock for '{$pRow['name_en']}' by {$qtyChange} (From {$prevQty} to {$newQty})", 'product', (string)$pId);
+                        $adjustedCount++;
+                    }
+                    if ($startedTx && $pdo->inTransaction()) $pdo->commit();
+                    $message = $adjustedCount > 1
+                        ? "Stock adjusted for {$adjustedCount} products successfully!"
+                        : "Stock adjusted successfully!";
+                    $activeTab = 'products';
+                } catch (Throwable $e) {
+                    if ($startedTx && $pdo->inTransaction()) $pdo->rollBack();
+                    $message = "Failed to adjust stock: " . $e->getMessage();
+                    $messageType = 'danger';
+                }
             }
         }
     }
@@ -355,39 +378,54 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST' && !isset($csrfError)) {
 
     // 8. Receive Supplier Delivery (Inbound PO)
     elseif ($action === 'receive_stock') {
-        $productId = (int)($_POST['product_id'] ?? 0);
-        $qty = max(1, (int)($_POST['qty_received'] ?? 0));
-        $supplierRef = trim($_POST['supplier_ref'] ?? '');
-        $notes = trim($_POST['notes'] ?? '');
-
-        $pStmt = $pdo->prepare("SELECT id, name_en, stock_qty FROM products WHERE id = ?");
-        $pStmt->execute([$productId]);
-        $prod = $pStmt->fetch(PDO::FETCH_ASSOC);
-
-        if ($prod) {
-            $prevStock = (int)$prod['stock_qty'];
-            $newStock = $prevStock + $qty;
-            $fullNotes = "Received delivery: " . ($supplierRef ?: 'Restock') . ($notes ? " ({$notes})" : '');
-
-            $pdo->prepare("UPDATE products SET stock_qty = ? WHERE id = ?")->execute([$newStock, $productId]);
-            $uid = StockControl::addLedgerEntry(
-                $productId,
-                $prod['name_en'],
-                'received',
-                (float)$qty,
-                (float)$prevStock,
-                (float)$newStock,
-                $supplierRef ?: ('REC-' . date('Ymd')),
-                $fullNotes,
-                (int)Auth::getUserId()
-            );
-
-            AuditLogger::log('STOCK_RECEIVED', "Received {$qty} units of '{$prod['name_en']}'. New balance: {$newStock}. Ref: {$supplierRef}", 'product', (string)$productId);
-            $message = "Received {$qty} units of '{$prod['name_en']}'. New balance is {$newStock}. (Ledger UID: {$uid})";
-            $messageType = 'success';
-        } else {
-            $message = "Product not found.";
+        if (!Auth::can('oil_care.stock')) {
+            $message = 'Permission denied: Cannot receive product stock.';
             $messageType = 'danger';
+        } else {
+            $productId = (int)($_POST['product_id'] ?? 0);
+            $qty = max(1, (int)($_POST['qty_received'] ?? 0));
+            $supplierRef = trim($_POST['supplier_ref'] ?? '');
+            $notes = trim($_POST['notes'] ?? '');
+            $isMysql = (Database::getDriver() === 'mysql');
+            $startedTx = !$pdo->inTransaction();
+            if ($startedTx) $pdo->beginTransaction();
+            try {
+                $pStmt = $pdo->prepare("SELECT id, name_en, stock_qty FROM products WHERE id = ?" . ($isMysql ? " FOR UPDATE" : ""));
+                $pStmt->execute([$productId]);
+                $prod = $pStmt->fetch(PDO::FETCH_ASSOC);
+
+                if ($prod) {
+                    $prevStock = (int)$prod['stock_qty'];
+                    $newStock = $prevStock + $qty;
+                    $fullNotes = "Received delivery: " . ($supplierRef ?: 'Restock') . ($notes ? " ({$notes})" : '');
+
+                    $pdo->prepare("UPDATE products SET stock_qty = ? WHERE id = ?")->execute([$newStock, $productId]);
+                    $uid = StockControl::addLedgerEntry(
+                        $productId,
+                        $prod['name_en'],
+                        'received',
+                        (float)$qty,
+                        (float)$prevStock,
+                        (float)$newStock,
+                        $supplierRef ?: ('REC-' . date('Ymd')),
+                        $fullNotes,
+                        (int)Auth::getUserId()
+                    );
+
+                    AuditLogger::log('STOCK_RECEIVED', "Received {$qty} units of '{$prod['name_en']}'. New balance: {$newStock}. Ref: {$supplierRef}", 'product', (string)$productId);
+                    if ($startedTx && $pdo->inTransaction()) $pdo->commit();
+                    $message = "Received {$qty} units of '{$prod['name_en']}'. New balance is {$newStock}. (Ledger UID: {$uid})";
+                    $messageType = 'success';
+                } else {
+                    if ($startedTx && $pdo->inTransaction()) $pdo->rollBack();
+                    $message = "Product not found.";
+                    $messageType = 'danger';
+                }
+            } catch (Throwable $e) {
+                if ($startedTx && $pdo->inTransaction()) $pdo->rollBack();
+                $message = "Failed to receive stock: " . $e->getMessage();
+                $messageType = 'danger';
+            }
         }
         $activeTab = 'products';
     }
@@ -509,6 +547,18 @@ foreach ($productCategories as $pc) {
 
 // Fetch all active products for client-side search, filtering, and instant pagination
 $allActiveProducts = $pdo->query("SELECT * FROM products WHERE is_active = 1 ORDER BY category_id ASC, category ASC, name_en ASC")->fetchAll(PDO::FETCH_ASSOC);
+$productsMissingInstallService = [];
+foreach ($allActiveProducts as $apCheck) {
+    $catCheck = null;
+    if (!empty($apCheck['category_id']) && isset($prodCatMap['id_' . $apCheck['category_id']])) {
+        $catCheck = $prodCatMap['id_' . $apCheck['category_id']];
+    } elseif (!empty($apCheck['category']) && isset($prodCatMap['code_' . $apCheck['category']])) {
+        $catCheck = $prodCatMap['code_' . $apCheck['category']];
+    }
+    if (InstallServiceManager::productNeedsInstallMapping($apCheck, $catCheck) && InstallServiceManager::resolveProductInstallServiceId($apCheck, $catCheck) === 0) {
+        $productsMissingInstallService[] = $apCheck;
+    }
+}
 $productBrands = [];
 foreach ($allActiveProducts as $activeProduct) {
     $brandName = trim((string)($activeProduct['brand'] ?? ''));
@@ -533,7 +583,7 @@ foreach ($allActiveProducts as $ap) {
 
     if ($apAvail <= 0) {
         $kpiCounts['out_of_stock']++;
-    } elseif ($apAvail <= $apMin || $apAvail <= 10) {
+    } elseif ($apAvail <= $apMin) {
         $kpiCounts['low_stock']++;
     } else {
         $kpiCounts['in_stock']++;
@@ -1616,6 +1666,18 @@ include dirname(__DIR__) . '/layouts/header.php';
 <div id="tab_products" class="tab-pane <?= $isProductCatalogView ? 'pw-product-catalog' : '' ?>" style="display: <?= ($activeTab === 'products') ? 'block' : 'none' ?>;">
 
     <?php if ($isProductCatalogView): ?>
+    <?php if (!empty($productsMissingInstallService)): ?>
+    <div role="status" style="background: #fff7ed; color: #9a3412; border: 1px solid #fed7aa; padding: 12px 16px; border-radius: var(--radius-md); margin-bottom: 16px; display: flex; align-items: flex-start; gap: 10px;">
+        <i class="fa-solid fa-triangle-exclamation" style="margin-top: 2px;"></i>
+        <div>
+            <strong>Technician service link missing</strong>
+            <div class="text-sm" style="margin-top: 3px;">
+                These parts normally need installation, so POS cannot suggest a technician service yet. Edit them and choose a Technician Service:
+                <?= htmlspecialchars(implode(', ', array_map(static fn(array $row): string => (string)$row['name_en'], $productsMissingInstallService)), ENT_QUOTES, 'UTF-8') ?>.
+            </div>
+        </div>
+    </div>
+    <?php endif; ?>
     <div class="page-content-heading">
         <div>
             <h2>Products</h2>
@@ -1632,6 +1694,13 @@ include dirname(__DIR__) . '/layouts/header.php';
             <p><?= count($products) ?> <?= count($products) === 1 ? 'product needs' : 'products need' ?> restocking · At or below the configured alert quantity.</p>
         </div>
         <button type="button" class="btn btn-secondary" onclick="openReceiveStockModal()"><i class="fa-solid fa-truck-ramp-box mr-1"></i> Receive Delivery</button>
+    </div>
+    <?php else: ?>
+    <div class="page-content-heading">
+        <div>
+            <h2>Manage Stock</h2>
+            <p>Track on-hand inventory, restocks, and stock adjustments.</p>
+        </div>
     </div>
     <?php endif; ?>
 
@@ -1659,12 +1728,12 @@ include dirname(__DIR__) . '/layouts/header.php';
         <div class="pw-kpi-card" data-kpi="in_stock" onclick="filterByKpi('in_stock')">
             <div class="pw-kpi-title"><span class="kpi-dot in-stock"></span> In stock</div>
             <div class="pw-kpi-num" style="color: #16a34a;"><?= $kpiCounts['in_stock'] ?></div>
-            <div class="pw-kpi-sub">More than 10 units</div>
+            <div class="pw-kpi-sub">Above minimum alert</div>
         </div>
         <div class="pw-kpi-card <?= $isLowStockView ? 'active' : '' ?>" data-kpi="low_stock" onclick="filterByKpi('low_stock')">
             <div class="pw-kpi-title"><span class="kpi-dot low-stock"></span> Low stock</div>
             <div class="pw-kpi-num" style="color: #d97706;"><?= $kpiCounts['low_stock'] ?></div>
-            <div class="pw-kpi-sub">10 units or fewer</div>
+            <div class="pw-kpi-sub">At or below alert limit</div>
         </div>
         <div class="pw-kpi-card" data-kpi="out_of_stock" onclick="filterByKpi('out_of_stock')">
             <div class="pw-kpi-title"><span class="kpi-dot out-of-stock"></span> Out of stock</div>
@@ -1764,7 +1833,7 @@ include dirname(__DIR__) . '/layouts/header.php';
                         $reserved = (int)($p['reserved_qty'] ?? 0);
                         $avail = max(0, $physical - $reserved);
                         $minAlert = (int)($p['min_stock_alert'] ?: 5);
-                        $isLow = ($avail > 0 && ($avail <= $minAlert || $avail <= 10));
+                        $isLow = ($avail > 0 && $avail <= $minAlert);
                         $isOut = ($avail <= 0);
                         
                         $cObj = null;
@@ -1840,6 +1909,22 @@ include dirname(__DIR__) . '/layouts/header.php';
                                     <div class="product-name-en"><?= htmlspecialchars($p['name_en']) ?></div>
                                     <?php if (!empty($p['name_km'])): ?>
                                         <div class="product-name-km"><?= htmlspecialchars($p['name_km']) ?></div>
+                                    <?php endif; ?>
+                                    <?php
+                                        $resolvedInstallId = InstallServiceManager::resolveProductInstallServiceId($p, $cObj);
+                                        $needsInstallLink = InstallServiceManager::productNeedsInstallMapping($p, $cObj);
+                                        $linkedSvcObj = ($resolvedInstallId > 0 && isset($installServiceMap[$resolvedInstallId])) ? $installServiceMap[$resolvedInstallId] : null;
+                                    ?>
+                                    <?php if ($linkedSvcObj): ?>
+                                        <div class="text-xs" style="margin-top: 3px; color: #c2410c;">
+                                            <i class="fa-solid fa-wrench mr-1"></i> <?= htmlspecialchars($linkedSvcObj['name_en'], ENT_QUOTES, 'UTF-8') ?>
+                                        </div>
+                                    <?php elseif ($needsInstallLink): ?>
+                                        <div style="margin-top: 4px;">
+                                            <span class="badge" style="background: #fff7ed; color: #c2410c; border: 1px solid #fed7aa; font-size: 10.5px;">
+                                                <i class="fa-solid fa-triangle-exclamation mr-1"></i> No technician service link
+                                            </span>
+                                        </div>
                                     <?php endif; ?>
                                 </div>
                             </div>
@@ -1920,6 +2005,7 @@ include dirname(__DIR__) . '/layouts/header.php';
                                         <a href="<?= APP_URL ?>/index.php?view=products&tab=ledger&product_id=<?= $p['id'] ?>">
                                             <i class="fa-solid fa-clipboard-list mr-2" style="color: #0284c7;"></i> Stock Ledger History
                                         </a>
+                                        <?php if (Auth::can('oil_care.delete')): ?>
                                         <div style="height: 1px; background: #e5e7eb; margin: 4px 0;"></div>
                                         <form action="" method="POST" onsubmit="return confirm('Delete <?= htmlspecialchars($p['name_en'], ENT_QUOTES) ?> from catalog?');" style="margin: 0;">
                                             <?= csrf_field() ?>
@@ -1929,6 +2015,7 @@ include dirname(__DIR__) . '/layouts/header.php';
                                                 <i class="fa-solid fa-trash-can mr-2"></i> Delete Product
                                             </button>
                                         </form>
+                                        <?php endif; ?>
                                     </div>
                                 </div>
                             </div>
@@ -2075,6 +2162,7 @@ include dirname(__DIR__) . '/layouts/header.php';
             <?= csrf_field() ?>
             <input type="hidden" name="action" value="adjust_stock">
             <input type="hidden" name="product_id" id="qr_product_id" value="">
+            <input type="hidden" name="product_ids" id="qr_product_ids" value="">
             <div class="modal-body">
                 <div style="margin-bottom: 14px;">
                     <label style="display: block; font-size: 12px; font-weight: 600; color: #6b7280; text-transform: uppercase;">Product</label>
@@ -2262,7 +2350,7 @@ include dirname(__DIR__) . '/layouts/header.php';
                 </div>
 
                 <div class="form-group" style="max-width: 520px;">
-                    <label class="form-label">Technician install service <span class="text-muted" style="font-weight: 400;">(optional)</span></label>
+                    <label class="form-label" for="prod_install_service_id">Technician Service <span class="text-muted" style="font-weight: 400;">(optional)</span></label>
                     <select name="install_service_id" id="prod_install_service_id" class="form-select">
                         <option value="">Use product category default</option>
                         <?php foreach ($installServices as $installService): ?>
@@ -2287,12 +2375,13 @@ include dirname(__DIR__) . '/layouts/header.php';
 
                 <div class="grid grid-cols-2" style="gap: 16px;">
                     <div class="form-group">
-                        <label class="form-label">Initial Stock Quantity *</label>
-                        <input type="number" name="stock_qty" id="prod_stock_qty" class="form-input" value="12" required>
+                        <label class="form-label" id="prod_stock_label">Initial Stock Quantity *</label>
+                        <input type="number" name="stock_qty" id="prod_stock_qty" class="form-input" value="12" min="0" required>
+                        <small id="prod_stock_help" class="text-xs text-muted" style="display: none; margin-top: 4px;">Locked on edit — stock changes only via sales, technician usage, or Stock Control.</small>
                     </div>
                     <div class="form-group">
                         <label class="form-label">Minimum Stock Alert</label>
-                        <input type="number" name="min_stock_alert" id="prod_min_alert" class="form-input" value="5">
+                        <input type="number" name="min_stock_alert" id="prod_min_alert" class="form-input" value="5" min="0">
                     </div>
                 </div>
 
@@ -2599,6 +2688,8 @@ function clearRowSelection() {
 
 function openQuickRestock(id, name, stock) {
     document.getElementById('qr_product_id').value = id;
+    const bulkIdsEl = document.getElementById('qr_product_ids');
+    if (bulkIdsEl) bulkIdsEl.value = '';
     document.getElementById('qr_product_name').innerText = name;
     document.getElementById('qr_current_stock').innerText = stock;
     document.getElementById('qr_qty_change').value = '10';
@@ -2607,8 +2698,10 @@ function openQuickRestock(id, name, stock) {
 
 function openBulkRestock() {
     if (pwState.selectedIds.size === 0) return;
-    const firstId = Array.from(pwState.selectedIds)[0];
-    openQuickRestock(firstId, `${pwState.selectedIds.size} Selected Products`, 'Multiple');
+    const ids = Array.from(pwState.selectedIds);
+    openQuickRestock(ids[0], `${ids.length} Selected Products`, 'Multiple');
+    const bulkIdsEl = document.getElementById('qr_product_ids');
+    if (bulkIdsEl) bulkIdsEl.value = ids.join(',');
 }
 
 function toggleRowMenu(e, btn) {
@@ -2734,7 +2827,17 @@ function openNewProductModal() {
     const costInputNew = document.getElementById('prod_cost_price');
     if (costInputNew) costInputNew.value = '25.00';
     document.getElementById('prod_sell_price').value = '35.00';
-    document.getElementById('prod_stock_qty').value = '10';
+    const stockInputNew = document.getElementById('prod_stock_qty');
+    const stockLabelNew = document.getElementById('prod_stock_label');
+    const stockHelpNew = document.getElementById('prod_stock_help');
+    if (stockInputNew) {
+        stockInputNew.value = '10';
+        stockInputNew.readOnly = false;
+        stockInputNew.style.backgroundColor = '';
+        stockInputNew.style.cursor = '';
+    }
+    if (stockLabelNew) stockLabelNew.innerText = 'Initial Stock Quantity *';
+    if (stockHelpNew) stockHelpNew.style.display = 'none';
     document.getElementById('prod_min_alert').value = '4';
     resetProductImageUI();
     openModal('productModal');
@@ -2817,7 +2920,17 @@ function openEditProductModal(btnOrP) {
     const costInputEdit = document.getElementById('prod_cost_price');
     if (costInputEdit) costInputEdit.value = p.cost_price_usd ? parseFloat(p.cost_price_usd).toFixed(2) : '0.00';
     document.getElementById('prod_sell_price').value = p.price_usd ? parseFloat(p.price_usd).toFixed(2) : '0.00';
-    document.getElementById('prod_stock_qty').value = p.stock_qty ?? 0;
+    const stockInputEdit = document.getElementById('prod_stock_qty');
+    const stockLabelEdit = document.getElementById('prod_stock_label');
+    const stockHelpEdit = document.getElementById('prod_stock_help');
+    if (stockInputEdit) {
+        stockInputEdit.value = p.stock_qty ?? 0;
+        stockInputEdit.readOnly = true;
+        stockInputEdit.style.backgroundColor = 'var(--bg-subtle, #f1f5f9)';
+        stockInputEdit.style.cursor = 'not-allowed';
+    }
+    if (stockLabelEdit) stockLabelEdit.innerText = 'Current Stock Quantity (Locked)';
+    if (stockHelpEdit) stockHelpEdit.style.display = 'block';
     document.getElementById('prod_min_alert').value = p.min_stock_alert ?? 0;
     resetProductImageUI();
     if (p.thumb_path || p.image_path) {

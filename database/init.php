@@ -24,11 +24,9 @@ function initDatabase(bool $force = false): void {
     if (!$force) {
         $requiredMigrations = [
             'init_database',
-            'base_migrations',
             'migrate_categories',
             'migrate_loyalty',
             'migrate_roles',
-            'pos_device_sales_and_closings',
             'migrate_bays_queue',
             'migrate_foundation',
             'migrate_cashier_controls',
@@ -40,8 +38,8 @@ function initDatabase(bool $force = false): void {
             'migrate_performance_reports',
             'migrate_cloud_sync',
             'migrate_disaster_recovery',
-            'migrate_crm_membership_reminders',
-            'migrate_product_category_install_service'
+            'migrate_product_category_install_service',
+            'migrate_service_work_area'
         ];
 
         try {
@@ -93,6 +91,7 @@ function initDatabase(bool $force = false): void {
         code VARCHAR(100) NOT NULL UNIQUE,
         label_en VARCHAR(150) NOT NULL,
         label_km VARCHAR(150) NOT NULL,
+        area VARCHAR(50) NOT NULL DEFAULT 'sales',
         sort_order INT DEFAULT 0
     ) {$charsetEngine}");
 
@@ -725,6 +724,12 @@ function initDatabase(bool $force = false): void {
         require_once __DIR__ . '/migrate_product_category_install_service.php';
         if (function_exists('migrateProductCategoryInstallService')) {
             migrateProductCategoryInstallService();
+        }
+    }
+    if (file_exists(__DIR__ . '/migrate_service_work_area.php')) {
+        require_once __DIR__ . '/migrate_service_work_area.php';
+        if (function_exists('migrateServiceWorkArea')) {
+            migrateServiceWorkArea();
         }
     }
 

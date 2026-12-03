@@ -21,54 +21,61 @@ require_once __DIR__ . '/NotificationManager.php';
 class SmartQueueEngine {
 
     /**
-     * Vehicle size multiplier lookup.
+     * Vehicle size multiplier is retired: durations come directly from per-vehicle
+     * `service_prices.estimated_minutes` rows. Kept returning 1.0 for callers.
      */
     public static function getVehicleMultiplier(PDO $pdo, string $vehicleType): float {
-        $cleanType = strtolower(trim($vehicleType));
-
-        if (in_array($cleanType, ['sedan', 'small_car', 'compact', 'saloon', 'car'], true)) {
-            return (float)get_setting('multiplier_sedan', '1.0');
-        } elseif (in_array($cleanType, ['suv_pickup', 'suv', 'pickup', 'truck_small'], true)) {
-            return (float)get_setting('multiplier_suv_pickup', '1.25');
-        } elseif (in_array($cleanType, ['van_truck', 'truck', 'van', 'commercial', 'large'], true)) {
-            return (float)get_setting('multiplier_van_truck', '1.4');
-        } elseif (in_array($cleanType, ['motorbike', 'motorcycle', 'moto'], true)) {
-            return (float)get_setting('multiplier_motorbike', '0.6');
-        }
-
         return 1.0;
     }
 
     /**
-     * Get base duration in minutes for a service.
+     * Get per-vehicle duration (or base duration fallback) in minutes for a service.
      */
-    public static function getServiceBaseDuration(PDO $pdo, int $serviceId): int {
+    public static function getServiceBaseDuration(PDO $pdo, int $serviceId, string $vehicleType = 'small_car'): int {
         if ($serviceId <= 0) return 15;
-        $stmt = $pdo->prepare("SELECT base_duration_minutes FROM services WHERE id = ?");
-        $stmt->execute([$serviceId]);
+        $stmt = $pdo->prepare("
+            SELECT COALESCE(sp.estimated_minutes, s.base_duration_minutes, 15) AS mins
+            FROM services s
+            LEFT JOIN service_prices sp ON sp.service_id = s.id AND sp.vehicle_type = ?
+            WHERE s.id = ?
+            LIMIT 1
+        ");
+        $stmt->execute([strtolower(trim($vehicleType)) ?: 'small_car', $serviceId]);
         $val = $stmt->fetchColumn();
         return ($val !== false && (int)$val > 0) ? (int)$val : 15;
     }
 
     /**
-     * Compute total estimated duration for an order based on service(s), vehicle type, and optional staff efficiency.
+     * Compute total estimated duration by summing each service's per-vehicle
+     * `service_prices.estimated_minutes` (with `base_duration_minutes` fallback).
      */
     public static function calculateEstimatedDuration(PDO $pdo, array $serviceIds, string $vehicleType, ?int $staffId = null): array {
-        $multiplier = self::getVehicleMultiplier($pdo, $vehicleType);
+        $cleanType = strtolower(trim($vehicleType)) ?: 'small_car';
         $baseTotal = 0;
 
         if (!empty($serviceIds)) {
-            $inClause = implode(',', array_map('intval', $serviceIds));
-            $rows = $pdo->query("SELECT id, base_duration_minutes FROM services WHERE id IN ($inClause)")->fetchAll(PDO::FETCH_ASSOC);
-            foreach ($rows as $r) {
-                $baseTotal += max(1, (int)($r['base_duration_minutes'] ?? 15));
+            $ids = array_values(array_filter(array_map('intval', $serviceIds), static fn(int $id): bool => $id > 0));
+            if (!empty($ids)) {
+                $placeholders = implode(',', array_fill(0, count($ids), '?'));
+                $stmt = $pdo->prepare("
+                    SELECT s.id, COALESCE(sp.estimated_minutes, s.base_duration_minutes, 15) AS mins
+                    FROM services s
+                    LEFT JOIN service_prices sp ON sp.service_id = s.id AND sp.vehicle_type = ?
+                    WHERE s.id IN ({$placeholders})
+                ");
+                $stmt->execute(array_merge([$cleanType], $ids));
+                $durationById = [];
+                foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $r) {
+                    $durationById[(int)$r['id']] = max(1, (int)$r['mins']);
+                }
+                foreach ($ids as $sid) {
+                    $baseTotal += $durationById[$sid] ?? 15;
+                }
             }
         }
         if ($baseTotal <= 0) {
             $baseTotal = 15; // default fallback
         }
-
-        $sizeAdjusted = (int)round($baseTotal * $multiplier);
 
         $staffFactor = 1.0;
         if ($staffId !== null && $staffId > 0) {
@@ -76,15 +83,67 @@ class SmartQueueEngine {
             $staffFactor = $staffStats['efficiency_factor'];
         }
 
-        $finalEstimated = (int)round($sizeAdjusted * $staffFactor);
+        $finalEstimated = (int)round($baseTotal * $staffFactor);
 
         return [
             'base_minutes' => $baseTotal,
-            'vehicle_multiplier' => $multiplier,
-            'size_adjusted_minutes' => $sizeAdjusted,
+            'vehicle_multiplier' => 1.0,
+            'size_adjusted_minutes' => $baseTotal,
             'staff_efficiency' => $staffFactor,
             'total_estimated_minutes' => max(1, $finalEstimated)
         ];
+    }
+
+    /**
+     * Sum per-vehicle service durations for an order, scoped to a specific bay
+     * work area ('wash', 'technician', or 'all'), including active same-bay add-ons.
+     */
+    public static function calculateOrderBayDuration(PDO $pdo, int $orderId, string $workArea = 'all'): int {
+        if ($orderId <= 0) return 0;
+        require_once __DIR__ . '/InstallServiceManager.php';
+
+        $stmt = $pdo->prepare("
+            SELECT oi.qty, oi.service_name, s.category AS service_category,
+                   c.work_area AS category_work_area,
+                   COALESCE(sp.estimated_minutes, s.base_duration_minutes, 15) AS mins
+            FROM orders o
+            JOIN order_items oi ON oi.order_id = o.id
+            INNER JOIN services s ON s.id = oi.service_id
+            LEFT JOIN categories c ON (s.category_id = c.id OR (s.category_id IS NULL AND c.type = 'service' AND c.code = s.category))
+            LEFT JOIN service_prices sp ON sp.service_id = s.id AND sp.vehicle_type = o.vehicle_type
+            WHERE o.id = ? AND oi.item_type IN ('service', 'repair')
+        ");
+        $stmt->execute([$orderId]);
+        $total = 0;
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $itemArea = InstallServiceManager::classifyServiceWorkArea([
+                'category' => $row['service_category'] ?? '',
+                'work_area' => $row['category_work_area'] ?? '',
+                'name_en' => $row['service_name'] ?? '',
+            ]);
+            if ($workArea !== 'all' && $itemArea !== $workArea) {
+                continue;
+            }
+            $total += max(1, (int)$row['mins']) * max(1, (int)($row['qty'] ?? 1));
+        }
+
+        // Include any active same-bay add-on orders linked to this parent visit
+        try {
+            $addonStmt = $pdo->prepare("
+                SELECT ao.id
+                FROM order_visit_addons va
+                JOIN orders ao ON ao.id = va.addon_order_id
+                WHERE va.parent_order_id = ?
+                  AND va.workflow_mode = 'same_bay'
+                  AND ao.status NOT IN ('cancelled', 'finished', 'paid')
+            ");
+            $addonStmt->execute([$orderId]);
+            foreach ($addonStmt->fetchAll(PDO::FETCH_COLUMN) as $addonOrderId) {
+                $total += self::calculateOrderBayDuration($pdo, (int)$addonOrderId, $workArea);
+            }
+        } catch (Throwable $t) {}
+
+        return $total;
     }
 
     /**
@@ -372,9 +431,14 @@ class SmartQueueEngine {
         try {
             $isAdjust = ($decision === 'adjust' || $decision === 'update');
             if ($isAdjust && $newBaseMinutes !== null && $newBaseMinutes > 0 && !empty($rev['service_id'])) {
-                // Update catalog base duration
-                $pdo->prepare("UPDATE services SET base_duration_minutes = ? WHERE id = ?")
-                    ->execute([$newBaseMinutes, $rev['service_id']]);
+                $svcId = (int)$rev['service_id'];
+                $revVehicleType = (string)($rev['vehicle_type'] ?? 'small_car');
+                $pdo->prepare("UPDATE service_prices SET estimated_minutes = ? WHERE service_id = ? AND vehicle_type = ?")
+                    ->execute([$newBaseMinutes, $svcId, $revVehicleType]);
+                if ($revVehicleType === 'small_car') {
+                    $pdo->prepare("UPDATE services SET base_duration_minutes = ? WHERE id = ?")
+                        ->execute([$newBaseMinutes, $svcId]);
+                }
 
                 $logMsg = "Manager/Owner {$userName} accepted review #{$reviewId} and adjusted service #{$rev['service_id']} ({$rev['service_name']}) base duration to {$newBaseMinutes}m. Notes: {$notes}";
                 $status = 'adjusted';
@@ -453,7 +517,7 @@ class SmartQueueEngine {
                 if ($skillTag === 'wash_only') $skillScore = 100;
                 elseif ($skillTag === 'wash_and_oil') $skillScore = 75;
                 elseif ($skillTag === 'detailing') $skillScore = 60;
-            } elseif ($taskType === 'oil_change') {
+            } elseif (in_array($taskType, ['oil_change', 'repair'], true)) {
                 if ($skillTag === 'oil_only') $skillScore = 100;
                 elseif ($skillTag === 'wash_and_oil') $skillScore = 75;
             } elseif ($taskType === 'detailing') {
@@ -531,10 +595,13 @@ class SmartQueueEngine {
         $occupiedTs = strtotime($bay['occupied_at']);
         $elapsedMinutes = max(0, (int)floor((time() - $occupiedTs) / 60));
 
-        // Total expected duration
-        $expectedMinutes = (int)($order['estimated_duration_minutes'] ?? 0);
+        // Total expected duration for this bay
+        $bayArea = (($bay['bay_type'] ?? '') === 'oil_change') ? 'technician' : 'wash';
+        $expectedMinutes = self::calculateOrderBayDuration($pdo, $orderId, $bayArea);
         if ($expectedMinutes <= 0) {
-            // Calculate on the fly
+            $expectedMinutes = (int)($order['estimated_duration_minutes'] ?? 0);
+        }
+        if ($expectedMinutes <= 0) {
             $calc = self::calculateEstimatedDuration($pdo, [], $order['vehicle_type'] ?? 'small_car');
             $expectedMinutes = $calc['total_estimated_minutes'];
         }
@@ -766,7 +833,11 @@ class SmartQueueEngine {
 
         $totalQueueMinutes = 0;
         foreach ($waitingCars as $wc) {
-            $dur = (int)($wc['estimated_duration_minutes'] ?? 0);
+            $wcId = (int)($wc['order_id'] ?? $wc['id'] ?? 0);
+            $dur = $wcId > 0 ? self::calculateOrderBayDuration($pdo, $wcId, 'all') : 0;
+            if ($dur <= 0) {
+                $dur = (int)($wc['estimated_duration_minutes'] ?? 0);
+            }
             if ($dur <= 0) {
                 $calc = self::calculateEstimatedDuration($pdo, [], $wc['vehicle_type'] ?? 'small_car');
                 $dur = $calc['total_estimated_minutes'];

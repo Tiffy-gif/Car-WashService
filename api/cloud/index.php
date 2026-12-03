@@ -45,53 +45,56 @@ function saveCloudState(string $storageFile, array $state): void {
     @file_put_contents($storageFile, json_encode($state, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE), LOCK_EX);
 }
 
-// 1. Verify Secret & Signature
+// 1. Verify Token, Secret & Signature (Fail-closed for all actions)
 $pdo = Database::getInstance();
 $cloudSecret = '';
+$cloudToken = '';
 try {
-    $secStmt = $pdo->query("SELECT setting_value FROM settings WHERE setting_key = 'cloud_api_secret'");
-    $cloudSecret = (string)$secStmt->fetchColumn();
+    $secStmt = $pdo->query("SELECT setting_key, setting_value FROM settings WHERE setting_key IN ('cloud_api_secret', 'cloud_api_token')");
+    foreach ($secStmt->fetchAll(PDO::FETCH_ASSOC) as $sRow) {
+        if ($sRow['setting_key'] === 'cloud_api_secret') {
+            $cloudSecret = trim((string)$sRow['setting_value']);
+        } elseif ($sRow['setting_key'] === 'cloud_api_token') {
+            $cloudToken = trim((string)$sRow['setting_value']);
+        }
+    }
 } catch (Exception $e) {}
 
-if (empty($cloudSecret)) {
-    $cloudSecret = '';
+if ($cloudSecret === '' || $cloudToken === '') {
+    http_response_code(503);
+    echo json_encode(['success' => false, 'error' => 'cloud_not_configured', 'message' => 'Cloud API token and secret must be configured before accepting requests.']);
+    exit;
 }
 
 $action = $_GET['action'] ?? $_POST['action'] ?? '';
 
-// Test helpers can bypass signature if called internally with test parameter
-$isTestHelper = in_array($action, ['set_cloud_price', 'set_cloud_conflict', 'reset_cloud_state', 'dump_cloud_state', 'set_cloud_user_status'], true);
+$headers = function_exists('getallheaders') ? getallheaders() : [];
+$token = (string)($headers['X-Shop-Token'] ?? $headers['x-shop-token'] ?? $_SERVER['HTTP_X_SHOP_TOKEN'] ?? '');
+$timestamp = (int)($headers['X-Shop-Timestamp'] ?? $headers['x-shop-timestamp'] ?? $_SERVER['HTTP_X_SHOP_TIMESTAMP'] ?? 0);
+$nonce = (string)($headers['X-Shop-Nonce'] ?? $headers['x-shop-nonce'] ?? $_SERVER['HTTP_X_SHOP_NONCE'] ?? '');
+$signature = (string)($headers['X-Shop-Signature'] ?? $headers['x-shop-signature'] ?? $_SERVER['HTTP_X_SHOP_SIGNATURE'] ?? '');
 
-if (!$isTestHelper) {
-    $headers = getallheaders();
-    $token = $headers['X-Shop-Token'] ?? $headers['x-shop-token'] ?? $_SERVER['HTTP_X_SHOP_TOKEN'] ?? '';
-    $timestamp = (int)($headers['X-Shop-Timestamp'] ?? $headers['x-shop-timestamp'] ?? $_SERVER['HTTP_X_SHOP_TIMESTAMP'] ?? 0);
-    $nonce = $headers['X-Shop-Nonce'] ?? $headers['x-shop-nonce'] ?? $_SERVER['HTTP_X_SHOP_NONCE'] ?? '';
-    $signature = $headers['X-Shop-Signature'] ?? $headers['x-shop-signature'] ?? $_SERVER['HTTP_X_SHOP_SIGNATURE'] ?? '';
+if ($token === '' || !hash_equals($cloudToken, $token)) {
+    http_response_code(401);
+    echo json_encode(['success' => false, 'error' => 'invalid_token', 'message' => 'Valid shop token required.']);
+    exit;
+}
 
-    // Verify token exists
-    if (empty($token)) {
-        http_response_code(401);
-        echo json_encode(['success' => false, 'error' => 'missing_token', 'message' => 'Shop token missing from request headers.']);
-        exit;
-    }
+// Verify timestamp within 5 minutes (prevent replay attacks)
+if ($timestamp <= 0 || abs(time() - $timestamp) > 300) {
+    http_response_code(403);
+    echo json_encode(['success' => false, 'error' => 'timestamp_expired', 'message' => 'Request timestamp is expired or out of tolerance.']);
+    exit;
+}
 
-    // Verify timestamp within 5 minutes (prevent replay attacks)
-    if (abs(time() - $timestamp) > 300) {
-        http_response_code(403);
-        echo json_encode(['success' => false, 'error' => 'timestamp_expired', 'message' => 'Request timestamp is expired or out of tolerance.']);
-        exit;
-    }
+// Verify HMAC-SHA256 signature
+$rawBody = (string)file_get_contents('php://input');
+$expectedSig = hash_hmac('sha256', "{$timestamp}.{$nonce}." . $rawBody, $cloudSecret);
 
-    // Verify HMAC-SHA256 signature
-    $rawBody = file_get_contents('php://input');
-    $expectedSig = hash_hmac('sha256', "{$timestamp}.{$nonce}." . $rawBody, $cloudSecret);
-
-    if (!hash_equals($expectedSig, $signature)) {
-        http_response_code(403);
-        echo json_encode(['success' => false, 'error' => 'invalid_signature', 'message' => 'Cryptographic signature mismatch.']);
-        exit;
-    }
+if ($signature === '' || !hash_equals($expectedSig, $signature)) {
+    http_response_code(403);
+    echo json_encode(['success' => false, 'error' => 'invalid_signature', 'message' => 'Cryptographic signature mismatch.']);
+    exit;
 }
 
 $state = getCloudState($storageFile);

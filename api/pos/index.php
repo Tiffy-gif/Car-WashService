@@ -16,6 +16,8 @@ require_once dirname(__DIR__, 2) . '/core/SmartQueueEngine.php';
 require_once dirname(__DIR__, 2) . '/core/MembershipManager.php';
 require_once dirname(__DIR__, 2) . '/core/AuditLogger.php';
 require_once dirname(__DIR__, 2) . '/core/OrderGate.php';
+require_once dirname(__DIR__, 2) . '/core/InstallServiceManager.php';
+require_once dirname(__DIR__, 2) . '/core/StockControl.php';
 require_once dirname(__DIR__, 2) . '/core/TelegramNotifier.php';
 // POS is a separate static client and can call this endpoint without visiting
 // index.php first. Ensure additive schema migrations have run before catalog
@@ -801,9 +803,19 @@ if ($action === 'staff_login') {
         CashierControl::clearFailedDeviceLogins($authDeviceId);
     }
 
-    $uStmt = $pdo->prepare("SELECT id, username, full_name, role, phone, status, is_sample_account FROM users WHERE username = ?");
+    $uStmt = $pdo->prepare("SELECT id, username, full_name, role, phone, status, is_sample_account, must_change_pin FROM users WHERE username = ?");
     $uStmt->execute([$username]);
     $user = $uStmt->fetch(PDO::FETCH_ASSOC);
+
+    if (!empty($user) && (int)($user['must_change_pin'] ?? 0) === 1) {
+        http_response_code(403);
+        echo json_encode([
+            'success' => false,
+            'error' => 'PIN_CHANGE_REQUIRED',
+            'message' => 'You must change your temporary PIN in the web Back Office before signing into POS.'
+        ]);
+        exit;
+    }
 
     // Day Closed Lockdown Check:
     // If the day is closed, cashier login is completely blocked.
@@ -941,7 +953,7 @@ if ($action === 'get_web_session') {
     }
 
     $webUserId = (int)Auth::getUserId();
-    $uStmt = $pdo->prepare("SELECT id, username, full_name, role, phone, status, is_sample_account FROM users WHERE id = ?");
+    $uStmt = $pdo->prepare("SELECT id, username, full_name, role, phone, status, is_sample_account, must_change_pin FROM users WHERE id = ?");
     $uStmt->execute([$webUserId]);
     $user = $uStmt->fetch(PDO::FETCH_ASSOC);
 
@@ -951,6 +963,16 @@ if ($action === 'get_web_session') {
             'success' => false,
             'error' => 'USER_INACTIVE',
             'message' => 'Staff account is inactive or not found.'
+        ]);
+        exit;
+    }
+
+    if ((int)($user['must_change_pin'] ?? 0) === 1) {
+        http_response_code(403);
+        echo json_encode([
+            'success' => false,
+            'error' => 'PIN_CHANGE_REQUIRED',
+            'message' => 'Please change your temporary PIN in the Back Office before continuing in POS.'
         ]);
         exit;
     }
@@ -1080,7 +1102,7 @@ if ($action === 'staff_logout') {
 if ($action === 'sync_catalog') {
     // 0. Categories (Active service & product categories from Category Control, sorted by sort_order)
     $categoriesRaw = $pdo->query("
-        SELECT id, type, code, name_en, name_km, icon, color, sort_order, is_active, install_service_id, updated_at, created_at
+        SELECT id, type, work_area, code, name_en, name_km, icon, color, sort_order, is_active, install_service_id, updated_at, created_at
         FROM categories 
         WHERE is_active = 1 AND type IN ('service', 'product') 
         ORDER BY sort_order ASC, id ASC
@@ -1088,17 +1110,25 @@ if ($action === 'sync_catalog') {
 
     $catCodeToId = [];
     $catIdToCode = [];
-    $categories = array_map(function($c) use (&$catCodeToId, &$catIdToCode) {
+    $catIdToWorkArea = [];
+    $categories = array_map(function($c) use (&$catCodeToId, &$catIdToCode, &$catIdToWorkArea) {
         $id = (int)$c['id'];
         $code = (string)$c['code'];
         $type = (string)$c['type'];
+        $workArea = ($type === 'service')
+            ? (($c['work_area'] ?? '') === 'technician' ? 'technician' : 'wash')
+            : null;
         $catCodeToId[$type . ':' . $code] = $id;
         $catCodeToId[$code] = $id;
         $catIdToCode[$id] = $code;
+        if ($workArea !== null) {
+            $catIdToWorkArea[$id] = $workArea;
+        }
 
         return [
             'id' => $id,
             'type' => $type,
+            'work_area' => $workArea,
             'code' => $code,
             'name_en' => $c['name_en'],
             'name_km' => $c['name_km'],
@@ -1119,14 +1149,14 @@ if ($action === 'sync_catalog') {
     ")->fetchColumn();
 
     $catFingerprint = implode(';', array_map(function($c) {
-        return "{$c['id']}:{$c['type']}:{$c['code']}:{$c['name_en']}:{$c['name_km']}:{$c['icon']}:{$c['color']}:{$c['sort_order']}:{$c['is_active']}:{$c['install_service_id']}";
+        return "{$c['id']}:{$c['type']}:{$c['work_area']}:{$c['code']}:{$c['name_en']}:{$c['name_km']}:{$c['icon']}:{$c['color']}:{$c['sort_order']}:{$c['is_active']}:{$c['install_service_id']}";
     }, $categories));
     $categoriesVersion = md5($catFingerprint);
     $categoriesUpdatedAt = $latestCatTimestamp ?: date('Y-m-d H:i:s');
 
     // 1. Services
     $servicesRaw = $pdo->query("SELECT id, name_en, name_km, category, category_id, description, icon, is_active, image_path, thumb_path, image_updated_at FROM services WHERE is_active = 1 ORDER BY category_id ASC, category ASC, id ASC")->fetchAll(PDO::FETCH_ASSOC);
-    $services = array_map(function($s) use ($catCodeToId, $catIdToCode) {
+    $services = array_map(function($s) use ($catCodeToId, $catIdToCode, $catIdToWorkArea) {
         $s['id'] = (int)$s['id'];
         if ($s['category_id'] !== null && $s['category_id'] !== '') {
             $s['category_id'] = (int)$s['category_id'];
@@ -1139,6 +1169,10 @@ if ($action === 'sync_catalog') {
         if (empty($s['category']) && $s['category_id'] && isset($catIdToCode[$s['category_id']])) {
             $s['category'] = $catIdToCode[$s['category_id']];
         }
+
+        $s['work_area'] = ($s['category_id'] && isset($catIdToWorkArea[$s['category_id']]))
+            ? $catIdToWorkArea[$s['category_id']]
+            : InstallServiceManager::classifyServiceWorkArea($s);
 
         $s['image_url'] = ImageStorage::getUrl($s['image_path'] ?? null);
         $s['thumb_url'] = ImageStorage::getUrl($s['thumb_path'] ?? null);
@@ -2111,9 +2145,10 @@ if ($action === 'create_order') {
             }
         }
 
-        // Check stock availability with row-level locks
+        // Check available stock (physical - reserved) with row-level locks
+        $isMysql = (Database::getDriver() === 'mysql');
         foreach ($productQuantities as $prodId => $reqQty) {
-            $pCheck = $pdo->prepare("SELECT id, name_en, stock_qty FROM products WHERE id = ? FOR UPDATE");
+            $pCheck = $pdo->prepare("SELECT id, name_en, stock_qty, COALESCE(reserved_qty, 0) AS reserved_qty FROM products WHERE id = ?" . ($isMysql ? " FOR UPDATE" : ""));
             $pCheck->execute([$prodId]);
             $prodRow = $pCheck->fetch(PDO::FETCH_ASSOC);
 
@@ -2121,9 +2156,10 @@ if ($action === 'create_order') {
                 throw new Exception("Product ID {$prodId} not found in system.");
             }
 
-            if ((int)$prodRow['stock_qty'] < $reqQty) {
+            $availQty = max(0, (int)$prodRow['stock_qty'] - (int)($prodRow['reserved_qty'] ?? 0));
+            if ($availQty < $reqQty) {
                 if (!$verifiedOverrideManager) {
-                    throw new Exception("ITEM_OUT_OF_STOCK: Insufficient stock for '{$prodRow['name_en']}'. Available: {$prodRow['stock_qty']}, Requested: {$reqQty}. Manager override required.");
+                    throw new Exception("ITEM_OUT_OF_STOCK: Insufficient stock for '{$prodRow['name_en']}'. Available: {$availQty}, Requested: {$reqQty}. Manager override required.");
                 }
                 AuditLogger::log('STOCK_OVERRIDE', "Manager {$verifiedOverrideManager['manager_name']} (#{$verifiedOverrideManager['manager_id']}) authorized zero-stock sale for product ID {$prodId} ({$prodRow['name_en']}) for Cashier #{$staffUserId}", 'order', null, $staffUserId, $stf['username'] ?? '', $stf['role'] ?? '');
             }
@@ -2149,10 +2185,11 @@ if ($action === 'create_order') {
         }
         $matchingUpsellOffers = MembershipManager::getMatchingUpsellOffers($pdo, $cartServiceIds, $cartProductIds, $vehicleType, $currentMileage);
 
-        // Prepared statements for price lookup
-        $svcPriceStmt = $pdo->prepare("SELECT price_usd FROM service_prices WHERE service_id = ? AND vehicle_type = ?");
-        $svcFallbackStmt = $pdo->prepare("SELECT price_usd FROM service_prices WHERE service_id = ? LIMIT 1");
-        $svcInfoStmt = $pdo->prepare("SELECT name_en, category, base_duration_minutes AS duration_min FROM services WHERE id = ?");
+        require_once __DIR__ . '/../../core/InstallServiceManager.php';
+        // Prepared statements for price & per-vehicle time lookup
+        $svcPriceStmt = $pdo->prepare("SELECT price_usd, estimated_minutes FROM service_prices WHERE service_id = ? AND vehicle_type = ?");
+        $svcFallbackStmt = $pdo->prepare("SELECT price_usd, estimated_minutes FROM service_prices WHERE service_id = ? LIMIT 1");
+        $svcInfoStmt = $pdo->prepare("SELECT s.name_en, s.category, c.work_area AS category_work_area, s.base_duration_minutes AS duration_min FROM services s LEFT JOIN categories c ON (s.category_id = c.id OR (s.category_id IS NULL AND c.type = 'service' AND c.code = s.category)) WHERE s.id = ?");
         $prodInfoStmt = $pdo->prepare("SELECT name_en, category, price_usd, stock_qty FROM products WHERE id = ?");
 
         foreach ($items as $it) {
@@ -2164,17 +2201,22 @@ if ($action === 'create_order') {
             $unitPriceUsd = 0.00;
             $itemName = $it['name'] ?? 'Item';
             $serviceCategory = '';
+            $serviceWorkArea = 'wash';
             $serviceDurationMinutes = 0;
+            $perVehicleMinutes = 0;
 
             if (in_array($type, ['service', 'repair'], true) && $sId) {
                 $svcPriceStmt->execute([$sId, $vehicleType]);
                 $priceRow = $svcPriceStmt->fetch();
+                $fallbackRow = null;
                 if ($priceRow) {
                     $unitPriceUsd = (float)$priceRow['price_usd'];
+                    $perVehicleMinutes = (int)($priceRow['estimated_minutes'] ?? 0);
                 } else {
                     $svcFallbackStmt->execute([$sId]);
                     $fallbackRow = $svcFallbackStmt->fetch();
                     $unitPriceUsd = $fallbackRow ? (float)$fallbackRow['price_usd'] : 0.00;
+                    $perVehicleMinutes = $fallbackRow ? (int)($fallbackRow['estimated_minutes'] ?? 0) : 0;
                 }
 
                 $svcInfoStmt->execute([$sId]);
@@ -2182,7 +2224,17 @@ if ($action === 'create_order') {
                 if ($svcInfo) {
                     $itemName = $svcInfo['name_en'];
                     $serviceCategory = strtolower(trim((string)($svcInfo['category'] ?? '')));
-                    $serviceDurationMinutes = max(0, (int)($svcInfo['duration_min'] ?? 0));
+                    $serviceWorkArea = InstallServiceManager::classifyServiceWorkArea([
+                        'category' => $svcInfo['category'] ?? '',
+                        'work_area' => $svcInfo['category_work_area'] ?? '',
+                        'name_en' => $svcInfo['name_en'] ?? '',
+                    ]);
+                    $resolvedPerUnitMin = $perVehicleMinutes > 0
+                        ? $perVehicleMinutes
+                        : max(0, (int)($svcInfo['duration_min'] ?? 0));
+                    $serviceDurationMinutes = $resolvedPerUnitMin * $qty;
+                } elseif ($perVehicleMinutes > 0) {
+                    $serviceDurationMinutes = $perVehicleMinutes * $qty;
                 }
 
                 // Check for included Member Benefit (Requirement 1: Included services show at no charge automatically)
@@ -2298,6 +2350,7 @@ if ($action === 'create_order') {
                 'type' => $type,
                 'name' => $itemName,
                 'service_category' => $serviceCategory,
+                'service_work_area' => $serviceWorkArea,
                 'duration_minutes' => $serviceDurationMinutes,
                 'unit_price_usd' => $unitPriceUsd,
                 'price_usd' => $unitPriceUsd,
@@ -2315,10 +2368,11 @@ if ($action === 'create_order') {
             $visitServiceTaskTypes = [];
             foreach ($preparedItems as $preparedItem) {
                 if (!in_array($preparedItem['type'], ['service', 'repair'], true)) continue;
-                $category = $preparedItem['service_category'];
-                $name = strtolower($preparedItem['name']);
-                $technical = in_array($category, ['repair', 'maintenance', 'care'], true) ||
-                    preg_match('/oil|filter|repair|mechanic|maintenance|tire|tyre|wheel\s*balance/', $name) === 1;
+                $workArea = $preparedItem['service_work_area'] ?? InstallServiceManager::classifyServiceWorkArea([
+                    'category' => $preparedItem['service_category'] ?? '',
+                    'name_en' => $preparedItem['name'] ?? '',
+                ]);
+                $technical = ($workArea === 'technician');
                 $visitServiceTaskTypes[] = $technical ? 'oil_change' : 'wash';
                 $visitAddonDurationMinutes += (int)$preparedItem['duration_minutes'];
             }
@@ -2440,10 +2494,14 @@ if ($action === 'create_order') {
                     echo json_encode(['success' => false, 'error' => 'Cash tendered ($' . number_format($totalTenderedInUsd, 2) . ') is less than total amount ($' . number_format($totalUsd, 2) . ')']);
                     exit;
                 }
-                if ($changeUsd === null && $changeKhr === 0) {
-                    $changeUsd = round(max(0, $totalTenderedInUsd - $totalUsd), 2);
+                $changeDueUsd = round(max(0.00, $totalTenderedInUsd - $totalUsd), 2);
+                if ($changeKhr > 0 && $exchangeRate > 0) {
+                    $maxChangeKhr = (int)round($changeDueUsd * $exchangeRate);
+                    $changeKhr = min(max(0, $changeKhr), $maxChangeKhr);
+                    $changeUsd = round(max(0.00, $changeDueUsd - ($changeKhr / $exchangeRate)), 2);
                 } else {
-                    $changeUsd = max(0.00, (float)($changeUsd ?? 0.00));
+                    $changeKhr = 0;
+                    $changeUsd = $changeDueUsd;
                 }
             } else {
                 $tenderedUsd = $totalUsd;
@@ -2523,13 +2581,21 @@ if ($action === 'create_order') {
                     ->execute([$idempotencyKey, $orderId]);
             }
         } else {
+        $orderEstimatedDurationMinutes = 0;
+        foreach ($preparedItems as $preparedItem) {
+            if (in_array($preparedItem['type'], ['service', 'repair'], true)) {
+                $orderEstimatedDurationMinutes += max(0, (int)($preparedItem['duration_minutes'] ?? 0));
+            }
+        }
+        $orderEstimatedDurationVal = $orderEstimatedDurationMinutes > 0 ? $orderEstimatedDurationMinutes : null;
+
         // Insert Order
         $insOrder = $pdo->prepare("
             INSERT INTO orders (
                 order_number, idempotency_key, source, pos_device_id, pos_device_name,
                 customer_id, vehicle_id, customer_name, customer_phone, plate_number, vehicle_type,
                 subtotal_usd, discount_usd, points_redeemed, points_discount_usd, total_usd, total_khr,
-                status, repair_status, repair_notes,
+                status, repair_status, repair_notes, estimated_duration_minutes,
                 payment_method, payment_status, amount_tendered_usd, amount_tendered_khr, change_usd, change_khr,
                 shift_id, exchange_rate, payment_ref,
                 cashier_id, created_by, synced_by, is_synced, synced_at,
@@ -2540,7 +2606,7 @@ if ($action === 'create_order') {
                 ?, ?, 'pos_app', ?, ?,
                 ?, ?, ?, ?, ?, ?,
                 ?, ?, ?, ?, ?, ?,
-                ?, ?, ?,
+                ?, ?, ?, ?,
                 ?, ?, ?, ?, ?, ?,
                 ?, ?, ?,
                 ?, ?, ?, ?, ?,
@@ -2554,7 +2620,7 @@ if ($action === 'create_order') {
             $orderNumber, $idempotencyKey, $device['id'], $device['device_name'],
             $customerId, $vehicleId, $customerName, ($customerPhone !== '' ? $customerPhone : null), $plateNumber, $vehicleType,
             $subtotalUsd, $totalDiscountUsd, $actualPointsRedeemed, $pointsDiscountUsd, $totalUsd, $totalKhr,
-            $status, $repairStatus, $repairNotes,
+            $status, $repairStatus, $repairNotes, $orderEstimatedDurationVal,
             $paymentMethod, $paymentStatus, $tenderedUsd, $tenderedKhr, $changeUsd, $changeKhr,
             $activeShiftIdVal, $exchangeRate, $paymentRef,
             ($orderCreatedBy ?: $verifiedUserId), $orderCreatedBy, $orderSyncedBy, ($isOfflineSync ? 1 : 0), ($isOfflineSync ? date('Y-m-d H:i:s') : null),
@@ -2608,12 +2674,11 @@ if ($action === 'create_order') {
                 ->execute([$bankSlipImg, $orderId]);
         }
 
-        // Insert Order Items and Deduct Stock
+        // Insert Order Items and manage stock via StockControl lifecycle
         $insItem = $pdo->prepare("
             INSERT INTO order_items (order_id, service_id, product_id, item_type, service_name, price_usd, price_khr, qty)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         ");
-        $stockUpdate = $pdo->prepare("UPDATE products SET stock_qty = stock_qty - ? WHERE id = ?");
 
         if ($loyaltyRewardGiven === 1) {
             $insItem->execute([
@@ -2628,9 +2693,24 @@ if ($action === 'create_order') {
                 $orderId, $pit['service_id'], $pit['product_id'], $pit['type'],
                 $pit['name'], $pit['price_usd'], $pit['price_khr'], $pit['qty']
             ]);
+        }
 
-            if (!empty($pit['product_id']) && in_array($pit['type'], ['product', 'spare_part'], true)) {
-                $stockUpdate->execute([$pit['qty'], $pit['product_id']]);
+        if (!empty($productQuantities)) {
+            if ($isPaid) {
+                StockControl::commitOrderStock($orderId, $orderNumber, $verifiedUserId);
+            } else {
+                foreach ($productQuantities as $pId => $pQty) {
+                    StockControl::reserveProduct(
+                        (int)$pId,
+                        (int)$pQty,
+                        $orderNumber,
+                        $verifiedUserId,
+                        (bool)$verifiedOverrideManager,
+                        null,
+                        null,
+                        (bool)$verifiedOverrideManager
+                    );
+                }
             }
         }
 
@@ -2650,18 +2730,31 @@ if ($action === 'create_order') {
             }
         }
 
-        // Oil change log
-        if ($currentMileage && $currentMileage > 0) {
+        // Oil change log: record only when an actual Oil Change / technical oil service was ordered
+        $hasOilChangeService = false;
+        foreach ($preparedItems as $pitCheck) {
+            if (!in_array($pitCheck['type'], ['service', 'repair'], true)) continue;
+            $techTaskType = InstallServiceManager::resolveTechnicianTaskType([
+                'category' => $pitCheck['service_category'] ?? '',
+                'work_area' => $pitCheck['service_work_area'] ?? '',
+                'name_en' => $pitCheck['name'] ?? '',
+            ]);
+            if ($techTaskType === 'oil_change') {
+                $hasOilChangeService = true;
+                break;
+            }
+        }
+        if ($hasOilChangeService && $currentMileage && $currentMileage > 0) {
             $pdo->prepare("
                 INSERT INTO oil_change_logs (
                     order_id, vehicle_id, customer_id, plate_number, customer_phone,
                     customer_name, oil_product_name, current_mileage, next_due_mileage,
                     oil_change_date, next_due_date, notes
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CURDATE(), ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ")->execute([
                 $orderId, $vehicleId, $customerId, $plateNumber, ($customerPhone !== '' ? $customerPhone : null),
                 $customerName, ($oilProductName ?: 'Engine Oil & Filter Service'),
-                $currentMileage, $nextOilMileage, $nextOilDate, $notes
+                $currentMileage, $nextOilMileage, date('Y-m-d'), $nextOilDate, $notes
             ]);
 
             if ($vehicleId) {
@@ -2942,7 +3035,7 @@ if ($action === 'sync_order_status' || $action === 'pay_order') {
         exit;
     }
     $tenderedUsd = isset($inputData['amount_tendered_usd']) ? (float)$inputData['amount_tendered_usd'] : (isset($_POST['amount_tendered_usd']) ? (float)$_POST['amount_tendered_usd'] : null);
-    $changeUsd = isset($inputData['change_usd']) ? (float)$inputData['change_usd'] : (isset($_POST['change_usd']) ? (float)$_POST['change_usd'] : null);
+    $changeUsd = 0.00;
     $paymentRef = trim($inputData['payment_ref'] ?? $_POST['payment_ref'] ?? '');
 
     // Validate status
@@ -3178,10 +3271,14 @@ if ($action === 'sync_order_status' || $action === 'pay_order') {
                 echo json_encode(['success' => false, 'error' => 'Cash tendered ($' . number_format($totalTenderedInUsd, 2) . ') is less than total amount ($' . number_format($totalUsd, 2) . ')']);
                 exit;
             }
-            if ($changeUsd === null && $changeKhr === 0) {
-                $changeUsd = round(max(0.00, $totalTenderedInUsd - $totalUsd), 2);
+            $changeDueUsd = round(max(0.00, $totalTenderedInUsd - $totalUsd), 2);
+            if ($changeKhr > 0 && $exchangeRate > 0) {
+                $maxChangeKhr = (int)round($changeDueUsd * $exchangeRate);
+                $changeKhr = min(max(0, $changeKhr), $maxChangeKhr);
+                $changeUsd = round(max(0.00, $changeDueUsd - ($changeKhr / $exchangeRate)), 2);
             } else {
-                $changeUsd = max(0.00, (float)($changeUsd ?? 0.00));
+                $changeKhr = 0;
+                $changeUsd = $changeDueUsd;
             }
         } else {
             $changeUsd = 0.00;
@@ -3280,6 +3377,11 @@ if ($action === 'sync_order_status' || $action === 'pay_order') {
             $id
         ]);
 
+        // Commit reserved stock into used once order is marked paid
+        if ($targetPaymentStatus === 'paid') {
+            StockControl::commitOrderStock($id, (string)($ord['order_number'] ?? "ORD-{$id}"), $staffId ?: null);
+        }
+
         // Award loyalty points for paid order
         $ptsEarned = 0;
         if ($customerId) {
@@ -3333,16 +3435,16 @@ if ($action === 'sync_order_status' || $action === 'pay_order') {
         $pdo->prepare("UPDATE orders SET status = 'waiting' WHERE id = ?")
             ->execute([$id]);
     } elseif ($newStatus === 'cancelled') {
-        // Putting stock back on cancellation handled in cancel_order action
         $pdo->prepare("UPDATE orders SET status = 'cancelled', payment_status = 'cancelled', repair_status = 'cancelled', cancelled_at = CURRENT_TIMESTAMP WHERE id = ?")
             ->execute([$id]);
+        StockControl::restoreOrReleaseForOrder($pdo, $id, (string)($ord['order_number'] ?? "ORD-{$id}"), $staffId ?: null, "Status changed to cancelled");
         try {
             Loyalty::reversePointsForOrder($pdo, $id, $staffId ?: null, "Cancelled via status update");
         } catch (Exception $e) {
             error_log("Loyalty reversal error in status update: " . $e->getMessage());
         }
         try {
-            require_once dirname(__DIR__) . '/core/OilCare.php';
+            require_once dirname(__DIR__, 2) . '/core/OilCare.php';
             OilCare::reverseOilChangeForOrder($pdo, $id, "Status changed to cancelled");
         } catch (Exception $e) {
             error_log("OilCare reversal error in status update: " . $e->getMessage());
@@ -3925,15 +4027,8 @@ if ($action === 'cancel_order') {
 
     $pdo->beginTransaction();
     try {
-        // 1. Restore product & spare part stock
-        $itemsStmt = $pdo->prepare("SELECT product_id, qty FROM order_items WHERE order_id = ? AND product_id IS NOT NULL AND item_type IN ('product', 'spare_part')");
-        $itemsStmt->execute([$id]);
-        $pItems = $itemsStmt->fetchAll(PDO::FETCH_ASSOC);
-
-        $restoreStockStmt = $pdo->prepare("UPDATE products SET stock_qty = stock_qty + ? WHERE id = ?");
-        foreach ($pItems as $pi) {
-            $restoreStockStmt->execute([$pi['qty'], $pi['product_id']]);
-        }
+        // 1. Restore sold product stock or release pending reservations with ledger audit
+        StockControl::restoreOrReleaseForOrder($pdo, $id, (string)$ord['order_number'], $cancelledByUserId, $fullReason);
 
         // 2. Soft-cancel crew assignments: Never hard delete
         $pdo->prepare("UPDATE order_washers SET is_active = 0 WHERE order_id = ?")->execute([$id]);
@@ -4602,56 +4697,6 @@ if ($action === 'save_pos_closing' || $action === 'close_day' || $action === 'sa
 }
 
 // ========================================================
-// 17. ACTION: reopen_daily_close / reopen_day
-// ========================================================
-if ($action === 'reopen_daily_close' || $action === 'reopen_day') {
-    $staffUserId = (int)($inputData['staff_id'] ?? $inputData['user_id'] ?? $_POST['staff_id'] ?? $_POST['user_id'] ?? 0);
-    $targetDate = trim($inputData['date'] ?? $_POST['date'] ?? date('Y-m-d'));
-    $deviceId = (int)($device['id'] ?? 0);
-
-    // SERVER-SIDE ROLE CHECK: Check real staff member from DB, never trust client input
-    $stf = null;
-    if ($staffUserId > 0) {
-        $stfStmt = $pdo->prepare("SELECT id, username, full_name, role, status FROM users WHERE id = ?");
-        $stfStmt->execute([$staffUserId]);
-        $stf = $stfStmt->fetch(PDO::FETCH_ASSOC);
-    }
-
-    if (!$stf || $stf['status'] !== 'active' || !in_array($stf['role'], ['owner', 'manager'], true)) {
-        http_response_code(403);
-        echo json_encode([
-            'success' => false,
-            'error' => 'PERMISSION_DENIED',
-            'message' => 'Only a Manager can reopen a closed day, never a cashier.'
-        ]);
-        exit;
-    }
-
-    // 1. Update pos_closings
-    $pdo->prepare("
-        UPDATE pos_closings 
-        SET status = 'reopened', reopened_by_user_id = ?, reopened_at = CURRENT_TIMESTAMP 
-        WHERE close_date = ? AND (pos_device_id = ? OR pos_device_id IS NULL OR ? = 0) AND status = 'closed'
-    ")->execute([$staffUserId, $targetDate, $deviceId, $deviceId]);
-
-    // 2. Update pos_daily_closes
-    $pdo->prepare("
-        UPDATE pos_daily_closes 
-        SET status = 'reopened', reopened_by_user_id = ?, reopened_at = CURRENT_TIMESTAMP 
-        WHERE close_date = ? AND (pos_device_id = ? OR pos_device_id IS NULL OR ? = 0) AND status = 'closed'
-    ")->execute([$staffUserId, $targetDate, $deviceId, $deviceId]);
-
-    $reopenerTitle = "{$stf['full_name']} (" . ucfirst($stf['role']) . ")";
-    echo json_encode([
-        'success' => true,
-        'message' => "Shift for {$targetDate} reopened successfully by {$reopenerTitle}.",
-        'reopened_by' => $reopenerTitle,
-        'reopened_at' => date('Y-m-d H:i:s')
-    ]);
-    exit;
-}
-
-// ========================================================
 // 18. ACTION: get_daily_close_status / daily_close_status / get_day_status
 // ========================================================
 if ($action === 'get_daily_close_status' || $action === 'daily_close_status' || $action === 'get_day_status') {
@@ -4921,9 +4966,9 @@ if ($action === 'fast_close_day') {
 }
 
 // ========================================================
-// 25. ACTION: reopen_day
+// 25. ACTION: reopen_daily_close / reopen_day
 // ========================================================
-if ($action === 'reopen_day') {
+if ($action === 'reopen_daily_close' || $action === 'reopen_day') {
     $targetDate = trim($inputData['date'] ?? $_POST['date'] ?? date('Y-m-d'));
     $reason = trim($inputData['reason'] ?? $_POST['reason'] ?? '');
     $mgrUser = trim($inputData['manager_username'] ?? $_POST['manager_username'] ?? '');
@@ -5493,6 +5538,13 @@ if ($action === 'get_washer_jobs') {
         ");
         $jobsStmt->execute([$stfUser['id'], $stfUser['id']]);
         $jobs = $jobsStmt->fetchAll(PDO::FETCH_ASSOC);
+        foreach ($jobs as &$wJob) {
+            $washBayMinutes = SmartQueueEngine::calculateOrderBayDuration($pdo, (int)$wJob['id'], 'wash');
+            if ($washBayMinutes > 0) {
+                $wJob['estimated_duration_minutes'] = $washBayMinutes;
+            }
+        }
+        unset($wJob);
     }
 
     // Today's jobs count for washer
@@ -5627,7 +5679,7 @@ if ($action === 'get_technical_jobs') {
                (SELECT {$svcConcat} FROM order_items oi WHERE oi.order_id = o.id) as service_names
         FROM orders o
         JOIN order_tasks ot ON o.id = ot.order_id
-        WHERE ot.task_type = 'oil_change' 
+        WHERE ot.task_type IN ('oil_change', 'repair') 
           AND ot.status IN ('ready_for_tech', 'waiting') 
           AND (o.bay_id IS NULL OR o.bay_id = 0)
           AND o.status NOT IN ('cancelled', 'finished')
@@ -5801,6 +5853,10 @@ if ($action === 'get_technical_jobs') {
         unset($recommendedPart);
         $activeJob['recommended_parts'] = array_values($recommendedPartMap);
         $activeJob['part_vehicle_type'] = $partVehicleType;
+        $techBayMinutes = SmartQueueEngine::calculateOrderBayDuration($pdo, $orderId, 'technician');
+        if ($techBayMinutes > 0) {
+            $activeJob['order']['estimated_duration_minutes'] = $techBayMinutes;
+        }
         try {
             $specStmt = $pdo->prepare("SELECT vs.oil_capacity_liters FROM orders o JOIN vehicles v ON v.id = o.vehicle_id JOIN vehicle_specs vs ON LOWER(v.make_model) LIKE CONCAT('%', LOWER(vs.model), '%') AND vs.is_active = 1 WHERE o.id = ? ORDER BY CHAR_LENGTH(vs.model) DESC LIMIT 1");
             $specStmt->execute([$orderId]);
@@ -5832,6 +5888,13 @@ if ($action === 'get_technical_jobs') {
         ");
         $cStmt->execute([$stfUser['id']]);
         $completedJobs = $cStmt->fetchAll(PDO::FETCH_ASSOC);
+        foreach ($completedJobs as &$cJob) {
+            $techBayMinutes = SmartQueueEngine::calculateOrderBayDuration($pdo, (int)$cJob['id'], 'technician');
+            if ($techBayMinutes > 0) {
+                $cJob['estimated_duration_minutes'] = $techBayMinutes;
+            }
+        }
+        unset($cJob);
     }
 
     echo json_encode([
@@ -6258,10 +6321,8 @@ if ($action === 'get_wait_times') {
         $extraMinutes = 0;
         if (count($cartServiceIds) > 1) {
             $otherIds = array_slice($cartServiceIds, 1);
-            $mult = SmartQueueEngine::getVehicleMultiplier($pdo, $vehicleType);
-            $inClause = implode(',', array_map('intval', $otherIds));
-            $otherDur = (int)$pdo->query("SELECT SUM(base_duration_minutes) FROM services WHERE id IN ($inClause)")->fetchColumn();
-            $extraMinutes = (int)round($otherDur * $mult);
+            $otherDurInfo = SmartQueueEngine::calculateEstimatedDuration($pdo, $otherIds, $vehicleType);
+            $extraMinutes = (int)($otherDurInfo['total_estimated_minutes'] ?? 0);
         }
         $cartMins = max(5, (int)$cartEstimate['estimated_wait_minutes'] + $extraMinutes);
         $cartWaitData = [

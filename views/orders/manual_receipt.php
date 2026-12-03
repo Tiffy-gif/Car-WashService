@@ -7,6 +7,12 @@ require_once dirname(__DIR__, 2) . '/core/Auth.php';
 require_once dirname(__DIR__, 2) . '/core/Language.php';
 require_once dirname(__DIR__, 2) . '/core/Helpers.php';
 
+Auth::requireAuth();
+if (!Auth::hasAnyRole(['owner', 'manager', 'cashier', 'admin', 'system_admin']) && !Auth::can('pos.view') && !Auth::can('pos.pay_order') && !Auth::can('orders.list')) {
+    http_response_code(403);
+    exit('Access denied.');
+}
+
 $shopNameEn = get_setting('shop_name_en', 'AquaGleam Car Wash & Detailing');
 $shopNameKm = get_setting('shop_name_km', 'អាខ្វាហ្គ្លីម សេវាកម្មលាងរថយន្ត និងម៉ូតូទំនើប');
 $shopPhone = get_setting('shop_phone', '012 334 556');

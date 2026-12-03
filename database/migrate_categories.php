@@ -277,8 +277,14 @@ function migrateCategories(bool $force = false): bool {
         foreach ($catMap['service'] as $code => $id) {
             $svcStmt->execute([$id, $code, $code]);
         }
+        // Map legacy 'maintenance' services to 'repair' (Basic Maintenance & Repair), never to 'wash'.
+        if (isset($catMap['service']['repair'])) {
+            $pdo->prepare("UPDATE services SET category_id = ?, category = 'repair' WHERE category IN ('maintenance', 'technical', 'oil_change') AND (category_id IS NULL OR category_id = 0)")
+                ->execute([$catMap['service']['repair']]);
+        }
         if (isset($catMap['service']['wash'])) {
-            $pdo->prepare("UPDATE services SET category_id = ?, category = 'wash' WHERE category_id IS NULL OR category_id = 0")->execute([$catMap['service']['wash']]);
+            $pdo->prepare("UPDATE services SET category_id = ?, category = 'wash' WHERE (category IS NULL OR category = '' OR category = 'wash') AND (category_id IS NULL OR category_id = 0)")
+                ->execute([$catMap['service']['wash']]);
         }
         migrateLog("Backfilled category_id for services.");
     }

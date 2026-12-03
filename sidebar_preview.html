@@ -1,0 +1,917 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Car Wash POS — Simplified Sidebar & Bay Architecture Preview</title>
+<style>
+  :root {
+    --bg-body: #f5f7fa;
+    --bg-surface: #ffffff;
+    --bg-subtle: #f8fafc;
+    --border: #e2e8f0;
+    --text-main: #0f172a;
+    --text-muted: #64748b;
+    --primary: #f97316;
+    --primary-dark: #ea580c;
+    --primary-bg: #fff7ed;
+    --primary-border: #fed7aa;
+    --wash-blue: #0369a1;
+    --wash-bg: #eff6ff;
+    --wash-border: #bae6fd;
+    --success: #15803d;
+    --success-bg: #f0fdf4;
+    --success-border: #bbf7d0;
+    --radius-md: 10px;
+    --radius-lg: 14px;
+    --shadow-sm: 0 1px 3px rgba(15, 23, 42, 0.06);
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Kantumruy Pro", sans-serif;
+    background: var(--bg-body);
+    color: var(--text-main);
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+  }
+
+  /* Preview Banner */
+  .preview-bar {
+    background: #0f172a;
+    color: #fff;
+    padding: 10px 20px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+    font-size: 13px;
+  }
+  .preview-bar strong { color: #fb923c; }
+  .preview-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .pill-btn {
+    border: 1px solid #334155;
+    background: #1e293b;
+    color: #e2e8f0;
+    padding: 6px 12px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all .15s;
+  }
+  .pill-btn:hover { background: #334155; }
+  .pill-btn.active {
+    background: var(--primary);
+    border-color: var(--primary);
+    color: #fff;
+  }
+  .role-select {
+    background: #1e293b;
+    color: #fff;
+    border: 1px solid #334155;
+    padding: 5px 10px;
+    border-radius: 8px;
+    font-size: 12px;
+    font-weight: 600;
+  }
+
+  /* App Frame */
+  .app-shell {
+    display: flex;
+    flex: 1;
+    min-height: 0;
+  }
+
+  /* Sidebar */
+  .sidebar {
+    width: 268px;
+    background: var(--bg-surface);
+    border-right: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    flex-shrink: 0;
+  }
+  .brand {
+    padding: 16px 18px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+  .brand-logo {
+    width: 36px; height: 36px;
+    border-radius: 10px;
+    background: linear-gradient(135deg, #0284c7, #0ea5e9);
+    color: #fff;
+    display: flex; align-items: center; justify-content: center;
+    font-weight: 800; font-size: 14px;
+    flex-shrink: 0;
+  }
+  .brand-title { font-weight: 700; font-size: 14px; }
+  .brand-sub { font-size: 11px; color: var(--text-muted); }
+
+  .nav-scroll {
+    padding: 12px 10px;
+    overflow-y: auto;
+    flex: 1;
+  }
+  .nav-single, .nav-group-btn {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 9px 12px;
+    border-radius: 9px;
+    border: none;
+    background: transparent;
+    color: #334155;
+    font-size: 13.5px;
+    font-weight: 600;
+    cursor: pointer;
+    text-align: left;
+    transition: background .15s, color .15s;
+  }
+  .nav-single:hover, .nav-group-btn:hover { background: #f1f5f9; color: var(--text-main); }
+  .nav-single.active {
+    background: var(--primary-bg);
+    color: var(--primary-dark);
+  }
+  .nav-group { margin-top: 3px; }
+  .nav-group-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .nav-group.open .nav-group-btn { color: var(--primary-dark); }
+  .nav-chevron { font-size: 11px; color: var(--text-muted); transition: transform .15s; }
+  .nav-group.open .nav-chevron { transform: rotate(180deg); color: var(--primary-dark); }
+
+  .nav-sub {
+    display: none;
+    padding: 3px 0 4px 26px;
+  }
+  .nav-group.open .nav-sub { display: block; }
+  .nav-sub-btn {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 7px 11px;
+    margin-bottom: 2px;
+    border-radius: 8px;
+    border: none;
+    background: transparent;
+    color: #475569;
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    text-align: left;
+  }
+  .nav-sub-btn:hover { background: #f8fafc; color: var(--text-main); }
+  .nav-sub-btn.active {
+    background: var(--primary-bg);
+    color: var(--primary-dark);
+    font-weight: 700;
+  }
+  .nav-badge {
+    font-size: 11px;
+    font-weight: 700;
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: #fef3c7;
+    color: #b45309;
+    border: 1px solid #fde68a;
+  }
+  .nav-badge.new {
+    background: #dbeafe;
+    color: #1d4ed8;
+    border-color: #bfdbfe;
+  }
+
+  .sidebar-footer {
+    padding: 12px 14px;
+    border-top: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 12.5px;
+  }
+  .avatar {
+    width: 32px; height: 32px; border-radius: 50%;
+    background: var(--primary-bg); color: var(--primary-dark);
+    display: flex; align-items: center; justify-content: center;
+    font-weight: 800; font-size: 12px;
+  }
+
+  /* Main Area */
+  .main {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+  .topbar {
+    height: 58px;
+    background: var(--bg-surface);
+    border-bottom: 1px solid var(--border);
+    padding: 0 24px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .topbar-title { font-size: 16px; font-weight: 700; }
+  .stats-chip-row { display: flex; gap: 8px; align-items: center; }
+  .stat-chip {
+    font-size: 12px;
+    font-weight: 600;
+    padding: 5px 11px;
+    border-radius: 999px;
+    background: var(--bg-subtle);
+    border: 1px solid var(--border);
+    color: var(--text-muted);
+  }
+  .stat-chip strong { color: var(--text-main); }
+
+  .content {
+    padding: 24px;
+    max-width: 1180px;
+    width: 100%;
+  }
+  .page-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 16px;
+    margin-bottom: 18px;
+    flex-wrap: wrap;
+  }
+  .page-head h1 { font-size: 21px; font-weight: 800; margin-bottom: 4px; }
+  .page-head p { font-size: 13px; color: var(--text-muted); }
+
+  /* In-Page Tabs Preview */
+  .inpage-tabs {
+    display: flex;
+    gap: 6px;
+    background: var(--bg-surface);
+    padding: 6px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border);
+    margin-bottom: 18px;
+    flex-wrap: wrap;
+  }
+  .inpage-tab {
+    padding: 7px 14px;
+    border-radius: 7px;
+    border: none;
+    background: transparent;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text-muted);
+    cursor: pointer;
+  }
+  .inpage-tab.active {
+    background: var(--primary);
+    color: #fff;
+  }
+
+  .card {
+    background: var(--bg-surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    padding: 18px 20px;
+    box-shadow: var(--shadow-sm);
+    margin-bottom: 18px;
+  }
+  .card h3 { font-size: 15px; font-weight: 700; margin-bottom: 10px; }
+
+  /* Bays 1-4 Visual */
+  .bays-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 14px;
+  }
+  @media (max-width: 960px) { .bays-grid { grid-template-columns: repeat(2, 1fr); } }
+  .bay-card {
+    border-radius: var(--radius-md);
+    padding: 15px;
+    border: 1px solid var(--border);
+    background: var(--bg-subtle);
+  }
+  .bay-card.wash { border-top: 4px solid #0284c7; background: #f8fbff; }
+  .bay-card.tech { border-top: 4px solid #ea580c; background: #fffaf5; }
+  .bay-tag {
+    display: inline-block;
+    font-size: 11px; font-weight: 700;
+    padding: 2px 9px; border-radius: 999px;
+    margin-bottom: 8px;
+  }
+  .bay-tag.wash { background: var(--wash-bg); color: var(--wash-blue); border: 1px solid var(--wash-border); }
+  .bay-tag.tech { background: var(--primary-bg); color: var(--primary-dark); border: 1px solid var(--primary-border); }
+  .bay-name { font-weight: 800; font-size: 15px; margin-bottom: 4px; }
+  .bay-desc { font-size: 12px; color: var(--text-muted); line-height: 1.45; }
+
+  /* Comparison grid */
+  .compare-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 16px;
+  }
+  @media (max-width: 820px) { .compare-grid { grid-template-columns: 1fr; } }
+  .list-clean { list-style: none; font-size: 13px; line-height: 1.75; }
+  .list-clean li { display: flex; justify-content: space-between; border-bottom: 1px dashed var(--border); padding: 4px 0; }
+  .badge-soft {
+    font-size: 11px; font-weight: 700;
+    padding: 2px 8px; border-radius: 999px;
+  }
+  .b-wash { background: var(--wash-bg); color: var(--wash-blue); border: 1px solid var(--wash-border); }
+  .b-tech { background: var(--primary-bg); color: var(--primary-dark); border: 1px solid var(--primary-border); }
+  .b-ok { background: var(--success-bg); color: var(--success); border: 1px solid var(--success-border); }
+
+  .muted-note {
+    font-size: 12.5px;
+    color: var(--text-muted);
+    background: var(--bg-subtle);
+    border-left: 3px solid var(--primary);
+    padding: 10px 14px;
+    border-radius: 6px;
+  }
+</style>
+</head>
+<body>
+
+<div class="preview-bar">
+  <div>
+    <strong>UI Architecture Preview</strong> — Click sidebar items to test the simplified navigation &amp; in-page tabs
+  </div>
+  <div class="preview-controls">
+    <button type="button" class="pill-btn active" id="btnModeOpt1" onclick="setMode('option1')">Option 1: Two Tabs on 1 Page (7 Groups / 15 Links)</button>
+    <button type="button" class="pill-btn" id="btnModeOpt2" onclick="setMode('option2')">Option 2: Separate Wash &amp; Tech Links (7 Groups / 16 Links)</button>
+    <button type="button" class="pill-btn" id="btnModeOld" onclick="setMode('current')">Current Sidebar (9 Groups / 28 Links)</button>
+    <select id="roleSelect" class="role-select" onchange="setRole(this.value)">
+      <option value="owner">Role: Shop Owner</option>
+      <option value="manager">Role: Manager</option>
+      <option value="cashier">Role: Cashier</option>
+      <option value="washer">Role: Washer</option>
+      <option value="mechanic">Role: Technician</option>
+    </select>
+  </div>
+</div>
+
+<div class="app-shell">
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-logo">IQ</div>
+      <div>
+        <div class="brand-title">My Car Wash</div>
+        <div class="brand-sub" id="sidebarCountSub">7 groups • 15 links</div>
+      </div>
+    </div>
+    <div class="nav-scroll" id="navContainer"></div>
+    <div class="sidebar-footer">
+      <div class="avatar" id="roleAvatar">OW</div>
+      <div>
+        <div style="font-weight:700;" id="roleTitle">Shop Owner</div>
+        <div style="font-size:11px;color:var(--text-muted);" id="roleSub">Full Access</div>
+      </div>
+    </div>
+  </aside>
+
+  <main class="main">
+    <header class="topbar">
+      <div class="topbar-title" id="topbarTitle">Bays &amp; Queue (Bays 1–4)</div>
+      <div class="stats-chip-row">
+        <span class="stat-chip">Wash Bays: <strong>Bays 1–3</strong></span>
+        <span class="stat-chip">Technician Bay: <strong>Bay 4</strong></span>
+      </div>
+    </header>
+    <div class="content" id="mainContent"></div>
+  </main>
+</div>
+
+<script>
+const MENUS = {
+  option1: [
+    { id: 'dashboard', title: 'Dashboard', single: true, page: 'dashboard', roles: ['owner','manager','cashier'] },
+    {
+      id: 'sales_ops', title: 'Sales & Operations', roles: ['owner','manager','cashier','washer','mechanic'],
+      items: [
+        { id: 'pos', label: 'POS Checkout', page: 'pos', roles: ['owner','manager','cashier'] },
+        { id: 'bays_queue', label: 'Bays & Queue', badge: '1–4', badgeType: 'new', page: 'bays_queue', roles: ['owner','manager','cashier'] },
+        { id: 'orders', label: 'Orders & Invoices', page: 'orders', roles: ['owner','manager','cashier'] },
+        { id: 'appointments', label: 'Appointments', page: 'appointments', roles: ['owner','manager','cashier'] },
+        { id: 'shift', label: 'My Shift History', page: 'shift', roles: ['cashier'] },
+        { id: 'washer_jobs', label: 'Washer Jobs (Bays 1–3)', page: 'washer_jobs', roles: ['washer'] },
+        { id: 'mechanic_jobs', label: 'Technician Jobs (Bay 4)', page: 'mechanic_jobs', roles: ['mechanic'] },
+      ]
+    },
+    {
+      id: 'customers', title: 'Customers', roles: ['owner','manager','cashier'],
+      items: [
+        { id: 'customers_list', label: 'Customers & Vehicles', page: 'customers', roles: ['owner','manager','cashier'] },
+        { id: 'oil_reminders', label: 'Oil Reminders', page: 'oil_reminders', roles: ['owner','manager','cashier'] },
+      ]
+    },
+    {
+      id: 'catalog', title: 'Jobs & Products', roles: ['owner','manager'],
+      items: [
+        { id: 'jobs_pricing', label: 'Wash & Repair Jobs', badge: '2 Tabs', badgeType: 'new', page: 'jobs_opt1', roles: ['owner','manager'] },
+        { id: 'products', label: 'Products & Parts', page: 'products', roles: ['owner','manager'] },
+      ]
+    },
+    {
+      id: 'stock', title: 'Stock', roles: ['owner','manager'],
+      items: [
+        { id: 'stock_manage', label: 'Manage Stock & Counts', page: 'stock_manage', roles: ['owner','manager'] },
+        { id: 'stock_requests', label: 'Technician Requests', badge: '2', page: 'stock_requests', roles: ['owner','manager'] },
+        { id: 'stock_movements', label: 'Movements & Supplies', page: 'stock_movements', roles: ['owner','manager'] },
+      ]
+    },
+    {
+      id: 'finance_reports', title: 'Finance & Reports', roles: ['owner','manager'],
+      items: [
+        { id: 'expenses', label: 'Expenses', page: 'expenses', roles: ['owner','manager'] },
+        { id: 'reports', label: 'Sales Reports', page: 'reports', roles: ['owner','manager'] },
+        { id: 'cash_shifts', label: 'Cash & Shifts', page: 'cash_shifts', roles: ['owner','manager'] },
+      ]
+    },
+    {
+      id: 'admin', title: 'Administration', roles: ['owner','manager'],
+      items: [
+        { id: 'staff', label: 'Staff & Roles', page: 'staff', roles: ['owner'] },
+        { id: 'settings', label: 'Settings & POS Devices', page: 'settings', roles: ['owner'] },
+        { id: 'audit_logs', label: 'Logs & Recovery', page: 'audit_logs', roles: ['owner','manager'] },
+      ]
+    }
+  ],
+  option2: [
+    { id: 'dashboard', title: 'Dashboard', single: true, page: 'dashboard', roles: ['owner','manager','cashier'] },
+    {
+      id: 'sales_ops', title: 'Sales & Operations', roles: ['owner','manager','cashier','washer','mechanic'],
+      items: [
+        { id: 'pos', label: 'POS Checkout', page: 'pos', roles: ['owner','manager','cashier'] },
+        { id: 'bays_queue', label: 'Bays & Queue', badge: '1–4', badgeType: 'new', page: 'bays_queue', roles: ['owner','manager','cashier'] },
+        { id: 'orders', label: 'Orders & Invoices', page: 'orders', roles: ['owner','manager','cashier'] },
+        { id: 'appointments', label: 'Appointments', page: 'appointments', roles: ['owner','manager','cashier'] },
+        { id: 'shift', label: 'My Shift History', page: 'shift', roles: ['cashier'] },
+        { id: 'washer_jobs', label: 'Washer Jobs (Bays 1–3)', page: 'washer_jobs', roles: ['washer'] },
+        { id: 'mechanic_jobs', label: 'Technician Jobs (Bay 4)', page: 'mechanic_jobs', roles: ['mechanic'] },
+      ]
+    },
+    {
+      id: 'customers', title: 'Customers', roles: ['owner','manager','cashier'],
+      items: [
+        { id: 'customers_list', label: 'Customers & Vehicles', page: 'customers', roles: ['owner','manager','cashier'] },
+        { id: 'oil_reminders', label: 'Oil Reminders', page: 'oil_reminders', roles: ['owner','manager','cashier'] },
+      ]
+    },
+    {
+      id: 'catalog', title: 'Jobs & Products', roles: ['owner','manager'],
+      items: [
+        { id: 'wash_services', label: 'Wash Services', badge: 'Bay 1–3', badgeType: 'new', page: 'jobs_wash_only', roles: ['owner','manager'] },
+        { id: 'tech_services', label: 'Maintenance & Repair', badge: 'Bay 4', page: 'jobs_tech_only', roles: ['owner','manager'] },
+        { id: 'products', label: 'Products & Parts', page: 'products', roles: ['owner','manager'] },
+      ]
+    },
+    {
+      id: 'stock', title: 'Stock', roles: ['owner','manager'],
+      items: [
+        { id: 'stock_manage', label: 'Manage Stock & Counts', page: 'stock_manage', roles: ['owner','manager'] },
+        { id: 'stock_requests', label: 'Technician Requests', badge: '2', page: 'stock_requests', roles: ['owner','manager'] },
+        { id: 'stock_movements', label: 'Movements & Supplies', page: 'stock_movements', roles: ['owner','manager'] },
+      ]
+    },
+    {
+      id: 'finance_reports', title: 'Finance & Reports', roles: ['owner','manager'],
+      items: [
+        { id: 'expenses', label: 'Expenses', page: 'expenses', roles: ['owner','manager'] },
+        { id: 'reports', label: 'Sales Reports', page: 'reports', roles: ['owner','manager'] },
+        { id: 'cash_shifts', label: 'Cash & Shifts', page: 'cash_shifts', roles: ['owner','manager'] },
+      ]
+    },
+    {
+      id: 'admin', title: 'Administration', roles: ['owner','manager'],
+      items: [
+        { id: 'staff', label: 'Staff & Roles', page: 'staff', roles: ['owner'] },
+        { id: 'settings', label: 'Settings & POS Devices', page: 'settings', roles: ['owner'] },
+        { id: 'audit_logs', label: 'Logs & Recovery', page: 'audit_logs', roles: ['owner','manager'] },
+      ]
+    }
+  ],
+  current: [
+    { id: 'dashboard', title: 'Dashboard', single: true, page: 'dashboard', roles: ['owner','manager','cashier'] },
+    {
+      id: 'sales_ops', title: 'Sales & Operations', roles: ['owner','manager','cashier','washer','mechanic'],
+      items: [
+        { id: 'pos', label: 'POS', page: 'pos', roles: ['owner','manager','cashier'] },
+        { id: 'appointments', label: 'Appointments', page: 'appointments', roles: ['owner','manager','cashier'] },
+        { id: 'orders', label: 'Orders & Invoices', page: 'orders', roles: ['owner','manager','cashier'] },
+        { id: 'shift', label: 'My Shift History', page: 'shift', roles: ['cashier'] },
+        { id: 'washer_jobs', label: 'Washer Screen', page: 'washer_jobs', roles: ['washer'] },
+        { id: 'mechanic_jobs', label: 'Technician Screen', page: 'mechanic_jobs', roles: ['mechanic'] },
+      ]
+    },
+    {
+      id: 'customers', title: 'Customers & Vehicles', roles: ['owner','manager','cashier'],
+      items: [
+        { id: 'customers_list', label: 'Customers', page: 'customers', roles: ['owner','manager','cashier'] },
+        { id: 'vehicle_history', label: 'Vehicle Service History', page: 'customers', roles: ['owner','manager','cashier'] },
+        { id: 'oil_reminders', label: 'Oil Reminders', page: 'oil_reminders', roles: ['owner','manager','cashier'] },
+      ]
+    },
+    {
+      id: 'services_cat', title: 'Services', roles: ['owner','manager'],
+      items: [
+        { id: 'services', label: 'Services & Pricing', page: 'services', roles: ['owner','manager'] },
+        { id: 'service_categories', label: 'Service Categories', page: 'services', roles: ['owner','manager'] },
+      ]
+    },
+    {
+      id: 'products_cat', title: 'Products', roles: ['owner','manager'],
+      items: [
+        { id: 'products', label: 'Product List', page: 'products', roles: ['owner','manager'] },
+        { id: 'product_categories', label: 'Product Categories', page: 'products', roles: ['owner','manager'] },
+      ]
+    },
+    {
+      id: 'stock_old', title: 'Stock', roles: ['owner','manager'],
+      items: [
+        { id: 'stock_manage', label: 'Manage Stock', page: 'stock_manage', roles: ['owner','manager'] },
+        { id: 'low_stock', label: 'Low Stock', page: 'stock_manage', roles: ['owner','manager'] },
+        { id: 'stock_requests', label: 'Technician Requests', badge: '2', page: 'stock_requests', roles: ['owner','manager'] },
+        { id: 'stock_movements', label: 'Stock Movements', page: 'stock_movements', roles: ['owner','manager'] },
+        { id: 'stock_supplies', label: 'Washing Supplies', page: 'stock_movements', roles: ['owner','manager'] },
+        { id: 'stock_counts', label: 'Physical Counts', page: 'stock_manage', roles: ['owner','manager'] },
+      ]
+    },
+    {
+      id: 'finance', title: 'Finance', roles: ['owner','manager'],
+      items: [
+        { id: 'expenses', label: 'Expenses', page: 'expenses', roles: ['owner','manager'] },
+        { id: 'expense_categories', label: 'Expense Categories', page: 'expenses', roles: ['owner','manager'] },
+      ]
+    },
+    {
+      id: 'reports', title: 'Reports', roles: ['owner','manager'],
+      items: [
+        { id: 'r1', label: 'Financial Summary', page: 'reports', roles: ['owner','manager'] },
+        { id: 'r2', label: 'Service Revenue', page: 'reports', roles: ['owner','manager'] },
+        { id: 'r3', label: 'Product Sales', page: 'reports', roles: ['owner','manager'] },
+        { id: 'r4', label: 'Cancelled Orders', page: 'reports', roles: ['owner','manager'] },
+        { id: 'r5', label: 'Cash Movements', page: 'cash_shifts', roles: ['owner','manager'] },
+        { id: 'r6', label: 'Cashier Sessions', page: 'cash_shifts', roles: ['owner','manager'] },
+        { id: 'r7', label: 'Daily Close Reports', page: 'cash_shifts', roles: ['owner','manager'] },
+      ]
+    },
+    {
+      id: 'admin_old', title: 'Administration', roles: ['owner','manager'],
+      items: [
+        { id: 'staff', label: 'Staff', page: 'staff', roles: ['owner'] },
+        { id: 'roles', label: 'Roles', page: 'staff', roles: ['owner'] },
+        { id: 'pos_devices', label: 'POS Devices', page: 'settings', roles: ['owner'] },
+        { id: 'settings', label: 'Settings', page: 'settings', roles: ['owner'] },
+        { id: 'recovery', label: 'Disaster & Paper Recovery', page: 'audit_logs', roles: ['owner','manager'] },
+        { id: 'sync', label: 'Cloud Sync Monitor', page: 'audit_logs', roles: ['owner','manager'] },
+        { id: 'audit', label: 'Audit History', page: 'audit_logs', roles: ['owner','manager'] },
+      ]
+    }
+  ]
+};
+
+const PAGES = {
+  bays_queue: {
+    title: 'Bays & Queue (Bays 1–4)',
+    subtitle: 'Live view separating Wash Bays (1–3) from Technician Bay (4).',
+    tabs: ['Live Bays 1–4', 'Waiting Queue'],
+    body: () => `
+      <div class="card">
+        <h3>Shop Bay Layout (4 Bays)</h3>
+        <div class="bays-grid">
+          <div class="bay-card wash">
+            <span class="bay-tag wash">Wash Bay • Bay 1</span>
+            <div class="bay-name">Bay 1 Premium</div>
+            <div class="bay-desc">Runs <strong>Washing Services</strong> (5-step wash flow, Washers only).</div>
+          </div>
+          <div class="bay-card wash">
+            <span class="bay-tag wash">Wash Bay • Bay 2</span>
+            <div class="bay-name">Bay 2</div>
+            <div class="bay-desc">Runs <strong>Washing Services</strong> (5-step wash flow, Washers only).</div>
+          </div>
+          <div class="bay-card wash">
+            <span class="bay-tag wash">Wash Bay • Bay 3</span>
+            <div class="bay-name">Bay 3</div>
+            <div class="bay-desc">Runs <strong>Washing Services</strong> (5-step wash flow, Washers only).</div>
+          </div>
+          <div class="bay-card tech">
+            <span class="bay-tag tech">Technician Bay • Bay 4</span>
+            <div class="bay-name">Bay 4 — Technician &amp; Oil</div>
+            <div class="bay-desc">Runs all <strong>Basic Maintenance &amp; Repair</strong> (Oil Change, Brake Pads, Tire, Battery, Wipers, Bulbs).</div>
+          </div>
+        </div>
+      </div>
+      <div class="muted-note">
+        Notice: In the current sidebar, <strong>Bays &amp; Queue</strong> was missing completely! Adding it here lets managers/owners monitor Wash Bays 1–3 vs Technician Bay 4 in one click.
+      </div>
+    `
+  },
+  jobs_opt1: {
+    title: 'Wash & Repair Jobs (Option 1 — Two Tabs on One Page)',
+    subtitle: 'Wash Services and Technician Maintenance are clearly separated by tabs; no confusing "Service Categories" page needed in the sidebar.',
+    tabs: ['Wash Services (Bays 1–3 • 5 Jobs)', 'Technician & Repair (Bay 4 • 7 Jobs)'],
+    body: (tabIdx) => tabIdx === 1 ? `
+      <div class="card" style="border-top: 4px solid #ea580c;">
+        <h3>Technician &amp; Repair Pricing — Bay 4 (Technician &amp; Oil)</h3>
+        <ul class="list-clean">
+          <li><span><strong>Oil Change</strong> (Motorbike / Small Car / SUV / Van)</span><span class="badge-soft b-tech">Bay 4 • 30m Small Car</span></li>
+          <li><span><strong>Tire Change &amp; Wheel Balance</strong></span><span class="badge-soft b-tech">Bay 4 • 30m</span></li>
+          <li><span><strong>Brake Pad Replacement (Labor)</strong></span><span class="badge-soft b-tech">Bay 4 • 40m</span></li>
+          <li><span><strong>Brake Inspection &amp; Adjustment</strong></span><span class="badge-soft b-tech">Bay 4 • 25m</span></li>
+          <li><span><strong>Battery Replacement &amp; Electrical Test</strong></span><span class="badge-soft b-tech">Bay 4 • 15m</span></li>
+          <li><span><strong>Headlight / Tail Bulb Change</strong></span><span class="badge-soft b-tech">Bay 4 • 15m</span></li>
+          <li><span><strong>Wiper Blade Change (Labor)</strong></span><span class="badge-soft b-tech">Bay 4 • 10m</span></li>
+        </ul>
+      </div>
+      <div class="muted-note">Option 1 keeps both job lists cleanly tabbed under <strong>Wash &amp; Repair Jobs</strong> while removing the separate <em>Service Categories</em> menu link.</div>` : `
+      <div class="card" style="border-top: 4px solid #0284c7;">
+        <h3>Wash Services Pricing — Bays 1–3 (Wash Bays)</h3>
+        <ul class="list-clean">
+          <li><span><strong>Exterior Wash</strong> (Motorbike / Small Car / SUV / Van)</span><span class="badge-soft b-wash">Bays 1–3 • 30m Small Car</span></li>
+          <li><span><strong>Interior Cleaning</strong></span><span class="badge-soft b-wash">Bays 1–3 • 25m</span></li>
+          <li><span><strong>Full Wash (Exterior + Interior)</strong></span><span class="badge-soft b-wash">Bays 1–3 • 40m</span></li>
+          <li><span><strong>Engine Bay Wash</strong></span><span class="badge-soft b-wash">Bays 1–3 • 20m</span></li>
+          <li><span><strong>Hydrophobic Wax &amp; Polish</strong></span><span class="badge-soft b-wash">Bays 1–3 • 35m</span></li>
+        </ul>
+      </div>
+      <div class="muted-note">Click the second tab <strong>Technician &amp; Repair (Bay 4)</strong> above to switch instantly without using another sidebar link.</div>`
+  },
+  jobs_wash_only: {
+    title: 'Wash Services — Bays 1–3 (Option 2)',
+    subtitle: 'Dedicated sidebar screen showing ONLY Wash Bay services for Washers.',
+    tabs: ['Wash Services (5 Jobs)'],
+    body: () => `
+      <div class="card" style="border-top: 4px solid #0284c7;">
+        <h3>Wash Bay Pricing (Bays 1–3)</h3>
+        <ul class="list-clean">
+          <li><span><strong>Exterior Wash</strong></span><span class="badge-soft b-wash">Bays 1–3 • Washers</span></li>
+          <li><span><strong>Interior Cleaning</strong></span><span class="badge-soft b-wash">Bays 1–3 • Washers</span></li>
+          <li><span><strong>Full Wash (Exterior + Interior)</strong></span><span class="badge-soft b-wash">Bays 1–3 • Washers</span></li>
+          <li><span><strong>Engine Bay Wash</strong></span><span class="badge-soft b-wash">Bays 1–3 • Washers</span></li>
+          <li><span><strong>Hydrophobic Wax &amp; Polish</strong></span><span class="badge-soft b-wash">Bays 1–3 • Washers</span></li>
+        </ul>
+      </div>
+      <div class="muted-note">In Option 2, <strong>Wash Services</strong> and <strong>Maintenance &amp; Repair</strong> are completely separate links in the sidebar.</div>`
+  },
+  jobs_tech_only: {
+    title: 'Maintenance & Repair — Bay 4 (Option 2)',
+    subtitle: 'Dedicated sidebar screen showing ONLY Technician Bay 4 jobs.',
+    tabs: ['Maintenance & Repair (7 Jobs)'],
+    body: () => `
+      <div class="card" style="border-top: 4px solid #ea580c;">
+        <h3>Bay 4 — Technician &amp; Oil Services</h3>
+        <ul class="list-clean">
+          <li><span><strong>Oil Change</strong></span><span class="badge-soft b-tech">Bay 4 • Technician</span></li>
+          <li><span><strong>Tire Change &amp; Wheel Balance</strong></span><span class="badge-soft b-tech">Bay 4 • Technician</span></li>
+          <li><span><strong>Brake Pad Replacement (Labor)</strong></span><span class="badge-soft b-tech">Bay 4 • Technician</span></li>
+          <li><span><strong>Brake Inspection &amp; Adjustment</strong></span><span class="badge-soft b-tech">Bay 4 • Technician</span></li>
+          <li><span><strong>Battery Replacement &amp; Electrical Test</strong></span><span class="badge-soft b-tech">Bay 4 • Technician</span></li>
+          <li><span><strong>Headlight / Tail Bulb Change</strong></span><span class="badge-soft b-tech">Bay 4 • Technician</span></li>
+          <li><span><strong>Wiper Blade Change (Labor)</strong></span><span class="badge-soft b-tech">Bay 4 • Technician</span></li>
+        </ul>
+      </div>`
+  },
+  services: {
+    title: 'Services & Pricing',
+    subtitle: 'One page with a top switch to Service Categories (no extra sidebar clutter).',
+    tabs: ['Services & Pricing (12)', 'Service Categories (2)'],
+    body: (tabIdx) => tabIdx === 1 ? `
+      <div class="card">
+        <h3>Service Categories (Inside In-Page Tab)</h3>
+        <ul class="list-clean">
+          <li><span><strong>Washing Services</strong> (<code>wash</code>)</span><span class="badge-soft b-wash">Wash Bay 1–3 • 5 services</span></li>
+          <li><span><strong>Basic Maintenance &amp; Repair</strong> (<code>repair</code>)</span><span class="badge-soft b-tech">Technician Bay 4 • 7 services</span></li>
+        </ul>
+      </div>` : `
+      <div class="card">
+        <h3>Services &amp; Pricing</h3>
+        <ul class="list-clean">
+          <li><span>Exterior Wash / Full Wash / Engine Bay Wash / Wax</span><span class="badge-soft b-wash">Wash</span></li>
+          <li><span>Oil Change / Brake Pad / Tire / Battery / Wiper / Bulb</span><span class="badge-soft b-tech">Technician</span></li>
+        </ul>
+      </div>`
+  },
+  products: {
+    title: 'Products & Parts',
+    subtitle: 'Product List and Product Categories grouped cleanly in one place.',
+    tabs: ['Product List (17)', 'Product Categories (5)'],
+    body: (tabIdx) => tabIdx === 1 ? `
+      <div class="card">
+        <h3>Product Categories (In-Page Tab)</h3>
+        <ul class="list-clean">
+          <li><span><strong>Engine Oils &amp; Oil Filters</strong></span><span class="badge-soft b-tech">Auto-prompt: Oil Change</span></li>
+          <li><span><strong>Spare Parts &amp; Hardware</strong></span><span class="badge-soft b-ok">Linked per product (7/7)</span></li>
+          <li><span><strong>Fluids &amp; Car Care Products</strong></span><span class="badge-soft">Retail Only (None)</span></li>
+        </ul>
+      </div>` : `
+      <div class="card">
+        <h3>Product List</h3>
+        <p style="font-size:13px;color:var(--text-muted);">Stock qty locked on Edit; shows Technician Service link &amp; missing-link warnings.</p>
+      </div>`
+  },
+  stock_manage: {
+    title: 'Manage Stock & Counts',
+    subtitle: 'Replaces 3 separate sidebar links (Manage Stock, Low Stock, Physical Counts) with clean tabs.',
+    tabs: ['All Stock', 'Low Stock', 'Physical Counts'],
+    body: () => `<div class="card"><h3>Stock Control Workspace</h3><p style="font-size:13px;color:var(--text-muted);">Switch seamlessly between All Stock, Low Stock alerts, and Physical Counts without leaving the page.</p></div>`
+  },
+  stock_requests: {
+    title: 'Technician Requests',
+    subtitle: 'Approve or reject Bay 4 spare parts requests with live pending badge.',
+    tabs: ['Pending Requests (2)', 'History'],
+    body: () => `<div class="card"><h3>Bay 4 Parts Dispatch</h3><p style="font-size:13px;color:var(--text-muted);">Pending technician part requests remain a top-level item under Stock because warehouse staff act on it immediately.</p></div>`
+  },
+  stock_movements: {
+    title: 'Movements & Supplies',
+    subtitle: 'Replaces 2 separate sidebar links (Stock Movements + Washing Supplies) with in-page tabs.',
+    tabs: ['Stock Movements Ledger', 'Washing Supplies (Chemicals)'],
+    body: () => `<div class="card"><h3>Ledger &amp; Wash Chemicals</h3><p style="font-size:13px;color:var(--text-muted);">Immutable stock audit trail plus wash-bay chemical levels in one tabbed screen.</p></div>`
+  },
+  reports: {
+    title: 'Sales Reports',
+    subtitle: 'Replaces 4 separate sidebar links with 4 instant tabs inside Reports.',
+    tabs: ['Financial Summary', 'Service Revenue', 'Product Sales', 'Cancelled Orders'],
+    body: () => `<div class="card"><h3>Unified Sales Reporting</h3><p style="font-size:13px;color:var(--text-muted);">Clicking <strong>Sales Reports</strong> opens Financial Summary immediately, with one-click tabs for Services, Products, and Cancelled Orders.</p></div>`
+  },
+  cash_shifts: {
+    title: 'Cash & Shifts',
+    subtitle: 'Replaces 3 separate sidebar links (Daily Close Reports, Cashier Sessions, Cash Movements).',
+    tabs: ['Daily Close Reports', 'Cashier Sessions', 'Cash Movements'],
+    body: () => `<div class="card"><h3>Cash Control &amp; Reconciliations</h3><p style="font-size:13px;color:var(--text-muted);">All shift closes, drawer drops, and daily reconciliations grouped together.</p></div>`
+  },
+  expenses: {
+    title: 'Expenses',
+    subtitle: 'Expenses list with Expense Categories accessible right from a top tab.',
+    tabs: ['Expenses', 'Expense Categories'],
+    body: () => `<div class="card"><h3>Shop Expenses</h3><p style="font-size:13px;color:var(--text-muted);">Record daily shop expenses or manage expense categories without an extra sidebar item.</p></div>`
+  },
+  staff: {
+    title: 'Staff & Roles',
+    subtitle: 'Combines Staff accounts and Role permissions into one clean Admin page.',
+    tabs: ['Staff Accounts', 'Roles & Permissions'],
+    body: () => `<div class="card"><h3>Team &amp; Permissions</h3><p style="font-size:13px;color:var(--text-muted);">Manage Owner, Manager, Cashier, Washer, and Technician PINs and role access together.</p></div>`
+  },
+  settings: {
+    title: 'Settings & POS Devices',
+    subtitle: 'Combines Shop Settings, Receipt/KHQR uploads, and POS terminal bindings.',
+    tabs: ['Shop & Receipt Settings', 'POS Devices'],
+    body: () => `<div class="card"><h3>Configuration</h3><p style="font-size:13px;color:var(--text-muted);">Shop info, PNG/JPG/WebP Logo &amp; KHQR upload, oil intervals, and authorized POS tablets.</p></div>`
+  },
+  audit_logs: {
+    title: 'Logs & Recovery',
+    subtitle: 'Groups infrequent technical tools (Audit History, Cloud Sync, Paper Recovery) into one place.',
+    tabs: ['Audit History', 'Cloud Sync Monitor', 'Disaster & Paper Recovery'],
+    body: () => `<div class="card"><h3>Audit, Sync &amp; Recovery Tools</h3><p style="font-size:13px;color:var(--text-muted);">Keeps daily navigation clean while retaining full audit logs, sync diagnostics, and offline recovery entry.</p></div>`
+  },
+  dashboard: {
+    title: 'Owner Dashboard & Sidebar Comparison',
+    subtitle: 'Before vs. After simplification summary.',
+    tabs: ['Overview'],
+    body: () => `
+      <div class="compare-grid">
+        <div class="card">
+          <h3>Current Sidebar (Complicated)</h3>
+          <ul class="list-clean">
+            <li><span>Total Menu Groups</span><strong>9 groups</strong></li>
+            <li><span>Total Owner Links</span><strong>28 visible links</strong></li>
+            <li><span>Stock sub-links</span><strong>6 separate links (1 file)</strong></li>
+            <li><span>Reports sub-links</span><strong>7 separate links</strong></li>
+            <li><span>Live Bays 1–4 Board</span><strong style="color:#dc2626;">Missing from sidebar</strong></li>
+          </ul>
+        </div>
+        <div class="card" style="border-color:var(--primary-border);">
+          <h3 style="color:var(--primary-dark);">Proposed Sidebar (Simple)</h3>
+          <ul class="list-clean">
+            <li><span>Total Menu Groups</span><strong>7 groups</strong></li>
+            <li><span>Total Owner Links</span><strong style="color:var(--success);">15 clear links (-46%)</strong></li>
+            <li><span>Stock sub-links</span><strong>3 daily links + in-page tabs</strong></li>
+            <li><span>Reports &amp; Finance</span><strong>3 links + in-page tabs</strong></li>
+            <li><span>Live Bays 1–4 Board</span><strong style="color:var(--success);">Included under Sales &amp; Ops</strong></li>
+          </ul>
+        </div>
+      </div>`
+  },
+  pos: { title: 'POS Checkout', subtitle: 'Opens /pos/ workstation.', tabs: ['POS Register'], body: () => `<div class="card"><h3>POS Register</h3><p style="font-size:13px;color:var(--text-muted);">Cashier creates orders, receives customer payments, and dispatches cars to Wash Bays 1–3 or Technician Bay 4.</p></div>` },
+  orders: { title: 'Orders & Invoices', subtitle: 'Today\'s orders, receipts, and ABA slip approvals.', tabs: ['All Orders', 'Pending ABA Verification'], body: () => `<div class="card"><h3>Orders &amp; Invoices</h3><p style="font-size:13px;color:var(--text-muted);">View receipts, approve ABA/KHQR slips, and track order statuses.</p></div>` },
+  appointments: { title: 'Appointments', subtitle: 'Booked wash & maintenance arrivals.', tabs: ['Upcoming Bookings'], body: () => `<div class="card"><h3>Scheduled Bookings</h3><p style="font-size:13px;color:var(--text-muted);">Check-in arriving customers directly into POS / queue.</p></div>` },
+  customers: { title: 'Customers & Vehicles', subtitle: 'Combines Customers directory with Vehicle Service History tab.', tabs: ['Customer Directory', 'Vehicle Service History'], body: () => `<div class="card"><h3>Customers &amp; Vehicles</h3><p style="font-size:13px;color:var(--text-muted);">Customer profiles, loyalty points, plate numbers, and full repair/wash history together.</p></div>` },
+  oil_reminders: { title: 'Oil Reminders', subtitle: 'Follow-up call list for due/overdue oil changes.', tabs: ['Due & Overdue', 'All Tracked Vehicles'], body: () => `<div class="card"><h3>Oil Change Follow-up</h3><p style="font-size:13px;color:var(--text-muted);">Call or message customers due for their next oil interval.</p></div>` },
+  shift: { title: 'My Shift History', subtitle: 'Cashier drawer & closing history.', tabs: ['My Shifts'], body: () => `<div class="card"><h3>Cashier Shift History</h3></div>` },
+  washer_jobs: { title: 'Washer Jobs (Bays 1–3)', subtitle: '5-step wash checklist & Wash Bay timer.', tabs: ['My Wash Bay Jobs'], body: () => `<div class="card"><h3>Wash Bays 1–3</h3><p style="font-size:13px;color:var(--text-muted);">Washer-only view showing active wash cars, 5-step flow, and per-vehicle wash timers.</p></div>` },
+  mechanic_jobs: { title: 'Technician Jobs (Bay 4)', subtitle: 'Hoist bay repairs, parts requests & inspection checklist.', tabs: ['Bay 4 Active Jobs'], body: () => `<div class="card"><h3>Bay 4 — Technician &amp; Oil</h3><p style="font-size:13px;color:var(--text-muted);">Technician-only view for Oil Change &amp; Basic Maintenance &amp; Repair orders.</p></div>` },
+};
+
+let state = { mode: 'option1', role: 'owner', openGroup: 'catalog', activeItem: 'jobs_pricing', activePage: 'jobs_opt1', activeTab: 0 };
+
+function setMode(m) {
+  state.mode = m;
+  document.getElementById('btnModeOpt1').classList.toggle('active', m === 'option1');
+  document.getElementById('btnModeOpt2').classList.toggle('active', m === 'option2');
+  document.getElementById('btnModeOld').classList.toggle('active', m === 'current');
+  if (state.role === 'owner' || state.role === 'manager') {
+    if (m === 'option1') {
+      state.openGroup = 'catalog'; state.activeItem = 'jobs_pricing'; state.activePage = 'jobs_opt1';
+    } else if (m === 'option2') {
+      state.openGroup = 'catalog'; state.activeItem = 'wash_services'; state.activePage = 'jobs_wash_only';
+    } else {
+      state.openGroup = 'services_cat'; state.activeItem = 'services'; state.activePage = 'services';
+    }
+    state.activeTab = 0;
+  }
+  render();
+}
+
+function setRole(r) {
+  state.role = r;
+  const info = {
+    owner: ['OW', 'Shop Owner', 'Full Access'],
+    manager: ['MG', 'Manager', 'Operations & Reports'],
+    cashier: ['CS', 'Cashier', 'POS, Bays & Customers'],
+    washer: ['WS', 'Washer', 'Wash Bays 1–3 Only'],
+    mechanic: ['TC', 'Technician', 'Bay 4 Only'],
+  }[r];
+  document.getElementById('roleAvatar').textContent = info[0];
+  document.getElementById('roleTitle').textContent = info[1];
+  document.getElementById('roleSub').textContent = info[2];
+
+  if (r === 'washer') { state.openGroup = 'sales_ops'; state.activeItem = 'washer_jobs'; state.activePage = 'washer_jobs'; }
+  else if (r === 'mechanic') { state.openGroup = 'sales_ops'; state.activeItem = 'mechanic_jobs'; state.activePage = 'mechanic_jobs'; }
+  else if (r === 'cashier') { state.openGroup = 'sales_ops'; state.activeItem = state.mode === 'current' ? 'pos' : 'bays_queue'; state.activePage = state.activeItem; }
+  else {
+    setMode(state.mode);
+    return;
+  }
+  state.activeTab = 0;
+  render();
+}
+
+function selectPage(itemId, pageKey, groupId) {
+  state.activeItem = itemId;
+  state.activePage = pageKey;
+  if (groupId) state.openGroup = groupId;
+  state.activeTab = 0;
+  render();
+}
+
+function toggleGroup(groupId) {
+  state.openGroup = (state.openGroup === groupId) ? null : groupId;
+  render();
+}
+
+function render() {
+  const groups = MENUS[state.mode].filter(g => g.roles.includes(state.role)).map(g => {
+    if (g.single) return g;
+    return { ...g, items: g.items.filter(it => it.roles.includes(state.role)) };
+  }).filter(g => g.single || g.items.length > 0);
+
+  let linkCount = 0;
+  groups.forEach(g => linkCount += g.single ? 1 : g.items.length);
+  document.getElementById('sidebarCountSub').textContent = `${groups.length} groups • ${linkCount} links`;
+
+  const navHtml = groups.map(g => {
+    if (g.single) {
+      const isAct = state.activeItem === g.id;
+      return `<button type="button" class="nav-single ${isAct ? 'active' : ''}" onclick="selectPage('${g.id}','${g.page}','')"><span>${g.title}</span></button>`;
+    }
+    const isOpen = state.openGroup === g.id || g.items.some(i => i.id === state.activeItem);
+    const itemsHtml = g.items.map(it => {
+      const bHtml = it.badge ? `<span class="nav-badge ${it.badgeType || ''}">${it.badge}</span>` : '';
+      return `<button type="button" class="nav-sub-btn ${state.activeItem === it.id ? 'active' : ''}" onclick="selectPage('${it.id}','${it.page}','${g.id}')"><span>${it.label}</span>${bHtml}</button>`;
+    }).join('');
+    return `
+      <div class="nav-group ${isOpen ? 'open' : ''}">
+        <button type="button" class="nav-group-btn" onclick="toggleGroup('${g.id}')">
+          <span class="nav-group-left"><span>${g.title}</span></span>
+          <span class="nav-chevron">▾</span>
+        </button>
+        <div class="nav-sub">${itemsHtml}</div>
+      </div>`;
+  }).join('');
+  document.getElementById('navContainer').innerHTML = navHtml;
+
+  const pg = PAGES[state.activePage] || PAGES.dashboard;
+  document.getElementById('topbarTitle').textContent = pg.title;
+  const tabsHtml = (pg.tabs && pg.tabs.length > 1)
+    ? `<div class="inpage-tabs">${pg.tabs.map((t, i) => `<button type="button" class="inpage-tab ${state.activeTab === i ? 'active' : ''}" onclick="state.activeTab=${i};render();">${t}</button>`).join('')}</div>`
+    : '';
+  document.getElementById('mainContent').innerHTML = `
+    <div class="page-head">
+      <div><h1>${pg.title}</h1><p>${pg.subtitle}</p></div>
+    </div>
+    ${tabsHtml}
+    ${pg.body(state.activeTab)}
+  `;
+}
+
+render();
+</script>
+</body>
+</html>

@@ -98,6 +98,26 @@ function migrateRoles(bool $force = false): bool {
     }
     migrateLog("Table 'permissions' ensured.");
 
+    // Ensure 'area' column exists on permissions if table pre-existed without it
+    if ($isSqlite) {
+        $permCols = $pdo->query("PRAGMA table_info(permissions)")->fetchAll(PDO::FETCH_ASSOC);
+        $hasArea = false;
+        foreach ($permCols as $pc) {
+            if (($pc['name'] ?? '') === 'area') {
+                $hasArea = true;
+                break;
+            }
+        }
+        if (!$hasArea) {
+            $pdo->exec("ALTER TABLE permissions ADD COLUMN area VARCHAR(50) NOT NULL DEFAULT 'sales'");
+        }
+    } else {
+        $hasArea = (bool)$pdo->query("SHOW COLUMNS FROM permissions LIKE 'area'")->fetch();
+        if (!$hasArea) {
+            $pdo->exec("ALTER TABLE permissions ADD COLUMN area VARCHAR(50) NOT NULL DEFAULT 'sales' AFTER label_km");
+        }
+    }
+
     // 3. Create `role_permissions` pivot table
     if ($isSqlite) {
         $pdo->exec("CREATE TABLE IF NOT EXISTS role_permissions (

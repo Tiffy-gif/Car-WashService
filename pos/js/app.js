@@ -15342,16 +15342,16 @@ class PosApp {
         if (!modal) return;
         const details = document.getElementById('oldShiftDetailsBox');
         if (details) {
-            const started = oldShift?.started_at || 'Previous Day';
+            const started = this.escapeHtml(oldShift?.started_at || 'Previous Day');
             const floatUsd = parseFloat(oldShift?.opening_cash_usd || 0).toFixed(2);
             details.innerHTML = `
                 <div style="display: flex; justify-content: space-between; margin-bottom: 4px;">
                     <span style="color: var(--text-muted);">Shift ID:</span>
-                    <strong style="font-family: monospace;">${oldShift?.shift_uid || ('#' + oldShift?.id)}</strong>
+                    <strong style="font-family: monospace;">${this.escapeHtml(oldShift?.shift_uid || ('#' + (oldShift?.id || '')))}</strong>
                 </div>
                 <div style="display: flex; justify-content: space-between; margin-bottom: 4px;">
                     <span style="color: var(--text-muted);">Cashier:</span>
-                    <strong>${oldShift?.cashier_name || 'Cashier'}</strong>
+                    <strong>${this.escapeHtml(oldShift?.cashier_name || 'Cashier')}</strong>
                 </div>
                 <div style="display: flex; justify-content: space-between; margin-bottom: 4px;">
                     <span style="color: var(--text-muted);">Started At:</span>
@@ -18161,14 +18161,14 @@ class PosApp {
         }
 
         container.innerHTML = orders.slice(0, 15).map(o => `
-            <div class="void-order-row" data-order-id="${o.id}" style="padding: 8px 12px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; cursor: pointer; transition: background 0.15s ease;">
+            <div class="void-order-row" data-order-id="${parseInt(o.id, 10) || 0}" style="padding: 8px 12px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; cursor: pointer; transition: background 0.15s ease;">
                 <div>
-                    <div style="font-weight: 800; font-size: 0.88rem; color: var(--text-main);">#${o.order_number} • <span style="color: var(--primary);">${o.plate_number || 'No Plate'}</span></div>
-                    <div style="font-size: 0.74rem; color: var(--text-muted);">${o.customer_name || 'Walk-in'} • ${o.created_at ? new Date(o.created_at.replace(/-/g, '/')).toLocaleTimeString() : ''}</div>
+                    <div style="font-weight: 800; font-size: 0.88rem; color: var(--text-main);">#${this.escapeHtml(String(o.order_number || ''))} • <span style="color: var(--primary);">${this.escapeHtml(o.plate_number || 'No Plate')}</span></div>
+                    <div style="font-size: 0.74rem; color: var(--text-muted);">${this.escapeHtml(o.customer_name || 'Walk-in')} • ${o.created_at ? this.escapeHtml(new Date(o.created_at.replace(/-/g, '/')).toLocaleTimeString()) : ''}</div>
                 </div>
                 <div style="text-align: right;">
                     <div style="font-weight: 850; font-size: 0.92rem; color: #059669;">$${parseFloat(o.total_usd || 0).toFixed(2)}</div>
-                    <span style="font-size: 0.7rem; padding: 1px 6px; border-radius: 4px; background: #f1f5f9; color: #475569; text-transform: uppercase;">${o.payment_method || 'Cash'}</span>
+                    <span style="font-size: 0.7rem; padding: 1px 6px; border-radius: 4px; background: #f1f5f9; color: #475569; text-transform: uppercase;">${this.escapeHtml(o.payment_method || 'Cash')}</span>
                 </div>
             </div>
         `).join('');
@@ -18320,10 +18320,10 @@ class PosApp {
         container.innerHTML = orders.slice(0, 15).map(o => `
             <div style="padding: 10px 12px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center;">
                 <div>
-                    <div style="font-weight: 800; font-size: 0.88rem; color: var(--text-main);">#${o.order_number} • <span style="color: var(--primary);">${o.plate_number || 'No Plate'}</span></div>
-                    <div style="font-size: 0.74rem; color: var(--text-muted);">${o.customer_name || 'Walk-in'} • $${parseFloat(o.total_usd || 0).toFixed(2)} • ${o.created_at ? new Date(o.created_at.replace(/-/g, '/')).toLocaleTimeString() : ''}</div>
+                    <div style="font-weight: 800; font-size: 0.88rem; color: var(--text-main);">#${this.escapeHtml(String(o.order_number || ''))} • <span style="color: var(--primary);">${this.escapeHtml(o.plate_number || 'No Plate')}</span></div>
+                    <div style="font-size: 0.74rem; color: var(--text-muted);">${this.escapeHtml(o.customer_name || 'Walk-in')} • $${parseFloat(o.total_usd || 0).toFixed(2)} • ${o.created_at ? this.escapeHtml(new Date(o.created_at.replace(/-/g, '/')).toLocaleTimeString()) : ''}</div>
                 </div>
-                <button type="button" class="btn btn-sm btn-primary btn-reprint-item" data-order-id="${o.id}" style="background: #0284c7; border-color: #0284c7; font-weight: 700; padding: 4px 10px; font-size: 0.8rem; display: inline-flex; align-items: center; gap: 5px;">
+                <button type="button" class="btn btn-sm btn-primary btn-reprint-item" data-order-id="${parseInt(o.id, 10) || 0}" style="background: #0284c7; border-color: #0284c7; font-weight: 700; padding: 4px 10px; font-size: 0.8rem; display: inline-flex; align-items: center; gap: 5px;">
                     <i class="fa-solid fa-print"></i> Reprint
                 </button>
             </div>
