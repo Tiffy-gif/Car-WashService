@@ -83,7 +83,11 @@ function run_migrate_disaster_recovery(bool $verbose = false): array {
     }
 
     // 4. Record migration
-    $stmt = $pdo->prepare("INSERT INTO schema_migrations (migration, executed_at) VALUES ('migrate_disaster_recovery', NOW()) ON DUPLICATE KEY UPDATE executed_at = NOW()");
+    if ($isSqlite) {
+        $stmt = $pdo->prepare("INSERT OR IGNORE INTO schema_migrations (migration, executed_at) VALUES ('migrate_disaster_recovery', CURRENT_TIMESTAMP)");
+    } else {
+        $stmt = $pdo->prepare("INSERT INTO schema_migrations (migration, executed_at) VALUES ('migrate_disaster_recovery', NOW()) ON DUPLICATE KEY UPDATE executed_at = NOW()");
+    }
     $stmt->execute();
 
     $log("Disaster Recovery migration completed successfully!");

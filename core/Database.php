@@ -84,6 +84,10 @@ class Database {
                         PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
                     ]);
                     self::$driver = 'sqlite';
+                    // PHP's default SQLite lock wait is effectively zero. A
+                    // handful of simultaneous browser requests during startup
+                    // can otherwise abort additive migrations mid-run.
+                    self::$instance->exec('PRAGMA busy_timeout = 5000');
                     self::$instance->exec('PRAGMA foreign_keys = ON;');
                 }
             }

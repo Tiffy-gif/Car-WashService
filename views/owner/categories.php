@@ -6,11 +6,12 @@ require_once dirname(__DIR__, 2) . '/core/Database.php';
 require_once dirname(__DIR__, 2) . '/core/Auth.php';
 require_once dirname(__DIR__, 2) . '/core/Language.php';
 require_once dirname(__DIR__, 2) . '/core/Helpers.php';
+require_once dirname(__DIR__, 2) . '/core/InstallServiceManager.php';
 
 Auth::requirePermission('categories.list');
 $pageTitle = __('nav_categories');
 $pdo = Database::getInstance();
-$installServices = $pdo->query("SELECT id, name_en, name_km, category FROM services WHERE is_active = 1 AND (LOWER(COALESCE(category, '')) IN ('repair', 'maintenance', 'technical', 'oil_change') OR LOWER(name_en) LIKE '%oil%change%' OR LOWER(name_en) LIKE '%repair%' OR LOWER(name_en) LIKE '%replacement%' OR LOWER(name_en) LIKE '%tire%' OR LOWER(name_en) LIKE '%tyre%' OR LOWER(name_en) LIKE '%wiper%') ORDER BY name_en ASC, id ASC")->fetchAll(PDO::FETCH_ASSOC);
+$installServices = InstallServiceManager::getActiveTechnicianServices($pdo);
 
 $message = null;
 $messageType = 'success';
@@ -55,13 +56,6 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST' && !isset($csrfError)) {
         }
         if ($type !== 'product') {
             $installServiceId = null;
-        } elseif ($installServiceId !== null) {
-            $serviceStmt = $pdo->prepare("SELECT id FROM services WHERE id = ? AND is_active = 1 AND (LOWER(COALESCE(category, '')) IN ('repair', 'maintenance', 'technical', 'oil_change') OR LOWER(name_en) LIKE '%oil%change%' OR LOWER(name_en) LIKE '%repair%' OR LOWER(name_en) LIKE '%replacement%' OR LOWER(name_en) LIKE '%tire%' OR LOWER(name_en) LIKE '%tyre%' OR LOWER(name_en) LIKE '%wiper%') LIMIT 1");
-            $serviceStmt->execute([$installServiceId]);
-            if (!$serviceStmt->fetchColumn()) {
-                $message = 'Choose an active service for this product category.';
-                $messageType = 'danger';
-            }
         }
 
         // Category type and code are stable identifiers once created. Changing
@@ -91,6 +85,21 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST' && !isset($csrfError)) {
         } else {
             $code = strtolower(preg_replace('/[^a-zA-Z0-9_]+/', '_', $code));
             $code = trim($code, '_');
+        }
+
+        if ($type === 'product' && $installServiceId !== null) {
+            $categoryForMapping = ['code' => $code, 'name_en' => $nameEn];
+            $selectedInstallService = null;
+            foreach ($installServices as $candidateService) {
+                if ((int)$candidateService['id'] === $installServiceId) {
+                    $selectedInstallService = $candidateService;
+                    break;
+                }
+            }
+            if (!$selectedInstallService || !InstallServiceManager::serviceMatchesProductCategory($categoryForMapping, $selectedInstallService)) {
+                $message = 'Choose a technician service that matches this product category.';
+                $messageType = 'danger';
+            }
         }
 
         if ($messageType === 'danger') {
@@ -213,15 +222,19 @@ $categories = $catListStmt->fetchAll(PDO::FETCH_ASSOC);
 
 $categoriesMissingInstallService = [];
 if ($typeFilter === 'product') {
-    $validInstallServiceIds = array_fill_keys(array_map(
-        static fn(array $service): int => (int)$service['id'],
-        $installServices
-    ), true);
     foreach ($categories as $categoryRow) {
-        $categoryKey = strtolower((string)($categoryRow['code'] ?? '') . ' ' . (string)($categoryRow['name_en'] ?? ''));
-        $normallyNeedsInstallation = preg_match('/engine.?oil|oil.?filter|tire|tyre|wiper|spare.?part|brake.?pad/', $categoryKey) === 1;
+        if ((int)($categoryRow['is_active'] ?? 0) !== 1 || !InstallServiceManager::categoryNeedsInstallMapping($categoryRow)) {
+            continue;
+        }
         $linkedServiceId = (int)($categoryRow['install_service_id'] ?? 0);
-        if ($normallyNeedsInstallation && ($linkedServiceId <= 0 || !isset($validInstallServiceIds[$linkedServiceId]))) {
+        $linkedService = null;
+        foreach ($installServices as $candidateService) {
+            if ((int)$candidateService['id'] === $linkedServiceId) {
+                $linkedService = $candidateService;
+                break;
+            }
+        }
+        if (!$linkedService || !InstallServiceManager::serviceMatchesProductCategory($categoryRow, $linkedService)) {
             $categoriesMissingInstallService[] = $categoryRow;
         }
     }
@@ -428,7 +441,7 @@ include dirname(__DIR__) . '/layouts/header.php';
                     <select name="install_service_id" id="cat_install_service_id" class="form-input">
                         <option value="">No linked service</option>
                         <?php foreach ($installServices as $installService): ?>
-                            <option value="<?= (int)$installService['id'] ?>">
+                            <option value="<?= (int)$installService['id'] ?>" data-service-name="<?= htmlspecialchars($installService['name_en'], ENT_QUOTES, 'UTF-8') ?>">
                                 <?= htmlspecialchars($installService['name_en'] . ' · ' . $installService['category']) ?>
                             </option>
                         <?php endforeach; ?>
@@ -459,6 +472,35 @@ function autoSuggestSlug(val) {
         let slug = val.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
         codeField.value = slug;
     }
+    syncInstallServiceChoices(codeField.value, val);
+}
+
+function installServiceMatchesCategory(categoryText, serviceName) {
+    const category = String(categoryText || '').toLowerCase();
+    const service = String(serviceName || '').toLowerCase();
+    if (/engine.?oil|oil.?filter/.test(category)) return /oil.*change|oil.*filter/.test(service);
+    if (/tire|tyre/.test(category)) return /tire|tyre/.test(service);
+    if (category.includes('wiper')) return service.includes('wiper');
+    if (category.includes('battery')) return service.includes('battery');
+    if (/brake.?pad/.test(category)) return service.includes('brake');
+    return false;
+}
+
+function syncInstallServiceChoices(code, name) {
+    const select = document.getElementById('cat_install_service_id');
+    if (!select) return;
+    const categoryText = String(code || '') + ' ' + String(name || '');
+    const currentValue = select.value;
+    let visibleMatches = 0;
+    Array.from(select.options).forEach((option, index) => {
+        if (index === 0) return;
+        const matched = installServiceMatchesCategory(categoryText, option.dataset.serviceName || option.textContent);
+        option.hidden = !matched;
+        option.disabled = !matched;
+        if (matched) visibleMatches++;
+    });
+    if (currentValue && select.selectedOptions[0]?.disabled) select.value = '';
+    select.dataset.hasMatchingService = visibleMatches > 0 ? '1' : '0';
 }
 
 function syncInstallServiceField(type) {
@@ -469,6 +511,9 @@ function syncInstallServiceField(type) {
     if (select) {
         select.disabled = !isProductCategory;
         if (!isProductCategory) select.value = '';
+    }
+    if (isProductCategory) {
+        syncInstallServiceChoices(document.getElementById('cat_code').value, document.getElementById('cat_name_en').value);
     }
 }
 

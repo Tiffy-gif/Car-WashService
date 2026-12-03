@@ -9,10 +9,11 @@ require_once dirname(__DIR__, 2) . '/core/Helpers.php';
 require_once dirname(__DIR__, 2) . '/core/ImageStorage.php';
 require_once dirname(__DIR__, 2) . '/core/TechnicalManager.php';
 require_once dirname(__DIR__, 2) . '/core/StockControl.php';
+require_once dirname(__DIR__, 2) . '/core/InstallServiceManager.php';
 
 Auth::requirePermission('oil_care.list');
 $pdo = Database::getInstance();
-$installServices = $pdo->query("SELECT id, name_en, category FROM services WHERE is_active = 1 AND (LOWER(COALESCE(category, '')) IN ('repair', 'maintenance', 'technical', 'oil_change') OR LOWER(name_en) LIKE '%oil%change%' OR LOWER(name_en) LIKE '%repair%' OR LOWER(name_en) LIKE '%replacement%' OR LOWER(name_en) LIKE '%tire%' OR LOWER(name_en) LIKE '%tyre%' OR LOWER(name_en) LIKE '%wiper%') ORDER BY name_en ASC, id ASC")->fetchAll(PDO::FETCH_ASSOC);
+$installServices = InstallServiceManager::getActiveTechnicianServices($pdo);
 
 $currentRole = Auth::getRole();
 $message = null;
@@ -120,9 +121,14 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST' && !isset($csrfError)) {
         }
 
         if (!$categoryError && $installServiceId !== null) {
-            $installServiceStmt = $pdo->prepare("SELECT id FROM services WHERE id = ? AND is_active = 1 AND (LOWER(COALESCE(category, '')) IN ('repair', 'maintenance', 'technical', 'oil_change') OR LOWER(name_en) LIKE '%oil%change%' OR LOWER(name_en) LIKE '%repair%' OR LOWER(name_en) LIKE '%replacement%' OR LOWER(name_en) LIKE '%tire%' OR LOWER(name_en) LIKE '%tyre%' OR LOWER(name_en) LIKE '%wiper%') LIMIT 1");
-            $installServiceStmt->execute([$installServiceId]);
-            if (!$installServiceStmt->fetchColumn()) {
+            $isActiveTechnicianService = false;
+            foreach ($installServices as $installService) {
+                if ((int)$installService['id'] === $installServiceId) {
+                    $isActiveTechnicianService = true;
+                    break;
+                }
+            }
+            if (!$isActiveTechnicianService) {
                 $message = 'Choose an active technician repair service for this product.';
                 $messageType = 'danger';
                 $categoryError = true;

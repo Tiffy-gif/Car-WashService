@@ -19,16 +19,9 @@ function migratePerformanceReports(bool $force = false): bool {
         executed_at DATETIME DEFAULT CURRENT_TIMESTAMP
     ) {$charsetEngine}");
 
-    $checkStmt = $pdo->prepare("SELECT COUNT(*) FROM schema_migrations WHERE migration = ?");
-    $checkStmt->execute(['migrate_performance_reports']);
-    if (!$force && (int)$checkStmt->fetchColumn() > 0) {
-        migrateLog("Migration 'migrate_performance_reports' has already been executed. Skipping.");
-        return true;
-    }
-
-    migrateLog("Starting Performance Dashboard, Timecards & Reports Migration...");
-
-    // 1. Create staff_timecards table
+    // Always ensure the core tables exist before consulting the migration
+    // ledger. Older SQLite files can have a recorded migration but missing
+    // tables after an interrupted initialization.
     $pdo->exec("CREATE TABLE IF NOT EXISTS staff_timecards (
         id {$autoInc},
         timecard_uid VARCHAR(64) NOT NULL UNIQUE,
@@ -71,6 +64,15 @@ function migratePerformanceReports(bool $force = false): bool {
         created_at DATETIME DEFAULT CURRENT_TIMESTAMP
     ) {$charsetEngine}");
     migrateLog("Table 'timecard_corrections' verified.");
+
+    $checkStmt = $pdo->prepare("SELECT COUNT(*) FROM schema_migrations WHERE migration = ?");
+    $checkStmt->execute(['migrate_performance_reports']);
+    if (!$force && (int)$checkStmt->fetchColumn() > 0) {
+        migrateLog("Migration 'migrate_performance_reports' has already been executed. Core timecard tables verified.");
+        return true;
+    }
+
+    migrateLog("Starting Performance Dashboard, Timecards & Reports Migration...");
 
     if (!$isSqlite) {
         try {

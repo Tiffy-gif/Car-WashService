@@ -19,6 +19,26 @@ function migrateFoundation(bool $force = false): bool {
         executed_at DATETIME DEFAULT CURRENT_TIMESTAMP
     ) {$charsetEngine}");
 
+    // Repair critical order columns even when an older/incomplete database
+    // already has the foundation migration recorded.
+    if ($isSqlite) {
+        $orderColumns = array_column($pdo->query('PRAGMA table_info("orders")')->fetchAll(PDO::FETCH_ASSOC), 'name');
+        if (!in_array('order_uid', $orderColumns, true)) {
+            $pdo->exec('ALTER TABLE orders ADD COLUMN order_uid VARCHAR(64) NULL');
+        }
+        if (!in_array('is_active', $orderColumns, true)) {
+            $pdo->exec('ALTER TABLE orders ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1');
+        }
+    } else {
+        $orderColumns = $pdo->query('SHOW COLUMNS FROM orders')->fetchAll(PDO::FETCH_COLUMN);
+        if (!in_array('order_uid', $orderColumns, true)) {
+            $pdo->exec('ALTER TABLE orders ADD COLUMN order_uid VARCHAR(64) NULL AFTER order_number');
+        }
+        if (!in_array('is_active', $orderColumns, true)) {
+            $pdo->exec('ALTER TABLE orders ADD COLUMN is_active TINYINT(1) NOT NULL DEFAULT 1');
+        }
+    }
+
     $checkStmt = $pdo->prepare("SELECT COUNT(*) FROM schema_migrations WHERE migration = ?");
     $checkStmt->execute(['migrate_foundation']);
     if (!$force && (int)$checkStmt->fetchColumn() > 0) {
@@ -179,6 +199,27 @@ function migrateFoundation(bool $force = false): bool {
         $omCols = $pdo->query("SHOW COLUMNS FROM order_mechanics")->fetchAll(PDO::FETCH_COLUMN);
         if (!in_array('is_active', $omCols, true)) {
             $pdo->exec("ALTER TABLE order_mechanics ADD COLUMN is_active TINYINT(1) NOT NULL DEFAULT 1");
+        }
+    } else {
+        // SQLite installations can be older than their migration ledger. Ensure
+        // columns used by the backfill exist before querying them; CREATE TABLE
+        // IF NOT EXISTS does not repair an existing table.
+        $sqliteColumns = static function (PDO $pdo, string $table): array {
+            return array_column($pdo->query("PRAGMA table_info(\"{$table}\")")->fetchAll(PDO::FETCH_ASSOC), 'name');
+        };
+        $ordersColumns = $sqliteColumns($pdo, 'orders');
+        if (!in_array('order_uid', $ordersColumns, true)) {
+            $pdo->exec("ALTER TABLE orders ADD COLUMN order_uid VARCHAR(64) NULL");
+        }
+        if (!in_array('is_active', $ordersColumns, true)) {
+            $pdo->exec("ALTER TABLE orders ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1");
+        }
+
+        foreach (['expenses', 'order_washers', 'order_mechanics'] as $table) {
+            $columns = $sqliteColumns($pdo, $table);
+            if ($columns && !in_array('is_active', $columns, true)) {
+                $pdo->exec("ALTER TABLE {$table} ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1");
+            }
         }
     }
 

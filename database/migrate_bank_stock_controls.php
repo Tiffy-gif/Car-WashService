@@ -29,79 +29,101 @@ function migrate_bank_stock_controls(bool $force = false): bool {
 
     migrateLog("Running Bank Transfer Approval & Stock Control Migration...");
 
+    // DESCRIBE and ALTER ... AFTER are MySQL-specific. Support the SQLite
+    // development database with PRAGMA and portable ALTER statements.
+    $getColumns = static function (string $table) use ($pdo, $isSqlite): array {
+        if ($isSqlite) {
+            $quoted = str_replace('"', '""', $table);
+            $rows = $pdo->query('PRAGMA table_info("' . $quoted . '")')->fetchAll(PDO::FETCH_ASSOC);
+            return array_map(static fn(array $row): string => (string)$row['name'], $rows);
+        }
+        return $pdo->query("DESCRIBE `{$table}`")->fetchAll(PDO::FETCH_COLUMN);
+    };
+    $addColumn = static function (string $table, string $column, string $definition, ?string $after = null) use ($pdo, $isSqlite): void {
+        $position = (!$isSqlite && $after !== null) ? " AFTER `{$after}`" : '';
+        $pdo->exec("ALTER TABLE `{$table}` ADD COLUMN `{$column}` {$definition}{$position}");
+    };
+
     // 1. Add columns to orders table
-    $orderCols = $pdo->query("DESCRIBE orders")->fetchAll(PDO::FETCH_COLUMN);
+    $orderCols = $getColumns('orders');
 
     if (!in_array('bank_slip_image', $orderCols, true)) {
-        $pdo->exec("ALTER TABLE orders ADD COLUMN bank_slip_image VARCHAR(255) DEFAULT NULL AFTER payment_ref");
+        $addColumn('orders', 'bank_slip_image', 'VARCHAR(255) DEFAULT NULL', 'payment_ref');
+        $orderCols[] = 'bank_slip_image';
         migrateLog("  - Added bank_slip_image to orders");
     }
 
     if (!in_array('bank_slip_uploaded_at', $orderCols, true)) {
-        $pdo->exec("ALTER TABLE orders ADD COLUMN bank_slip_uploaded_at DATETIME DEFAULT NULL AFTER bank_slip_image");
+        $addColumn('orders', 'bank_slip_uploaded_at', 'DATETIME DEFAULT NULL', 'bank_slip_image');
+        $orderCols[] = 'bank_slip_uploaded_at';
         migrateLog("  - Added bank_slip_uploaded_at to orders");
     }
 
     if (!in_array('payment_verified_by_id', $orderCols, true)) {
-        $pdo->exec("ALTER TABLE orders ADD COLUMN payment_verified_by_id INT DEFAULT NULL AFTER bank_slip_uploaded_at");
+        $addColumn('orders', 'payment_verified_by_id', 'INT DEFAULT NULL', 'bank_slip_uploaded_at');
+        $orderCols[] = 'payment_verified_by_id';
         migrateLog("  - Added payment_verified_by_id to orders");
     }
 
     if (!in_array('payment_verified_by_name', $orderCols, true)) {
-        $pdo->exec("ALTER TABLE orders ADD COLUMN payment_verified_by_name VARCHAR(100) DEFAULT NULL AFTER payment_verified_by_id");
+        $addColumn('orders', 'payment_verified_by_name', 'VARCHAR(100) DEFAULT NULL', 'payment_verified_by_id');
+        $orderCols[] = 'payment_verified_by_name';
         migrateLog("  - Added payment_verified_by_name to orders");
     }
 
     if (!in_array('payment_verified_at', $orderCols, true)) {
-        $pdo->exec("ALTER TABLE orders ADD COLUMN payment_verified_at DATETIME DEFAULT NULL AFTER payment_verified_by_name");
+        $addColumn('orders', 'payment_verified_at', 'DATETIME DEFAULT NULL', 'payment_verified_by_name');
+        $orderCols[] = 'payment_verified_at';
         migrateLog("  - Added payment_verified_at to orders");
     }
 
     if (!in_array('payment_rejection_reason', $orderCols, true)) {
-        $pdo->exec("ALTER TABLE orders ADD COLUMN payment_rejection_reason VARCHAR(255) DEFAULT NULL AFTER payment_verified_at");
+        $addColumn('orders', 'payment_rejection_reason', 'VARCHAR(255) DEFAULT NULL', 'payment_verified_at');
+        $orderCols[] = 'payment_rejection_reason';
         migrateLog("  - Added payment_rejection_reason to orders");
     }
 
     if (!in_array('paper_receipt_fallback', $orderCols, true)) {
-        $pdo->exec("ALTER TABLE orders ADD COLUMN paper_receipt_fallback TINYINT(1) DEFAULT 0 AFTER payment_rejection_reason");
+        $addColumn('orders', 'paper_receipt_fallback', 'TINYINT(1) DEFAULT 0', 'payment_rejection_reason');
+        $orderCols[] = 'paper_receipt_fallback';
         migrateLog("  - Added paper_receipt_fallback to orders");
     }
 
     if (!in_array('paper_receipt_authorized_by', $orderCols, true)) {
-        $pdo->exec("ALTER TABLE orders ADD COLUMN paper_receipt_authorized_by VARCHAR(100) DEFAULT NULL AFTER paper_receipt_fallback");
+        $addColumn('orders', 'paper_receipt_authorized_by', 'VARCHAR(100) DEFAULT NULL', 'paper_receipt_fallback');
+        $orderCols[] = 'paper_receipt_authorized_by';
         migrateLog("  - Added paper_receipt_authorized_by to orders");
     }
 
     // 2. Add columns to products table
-    $productCols = $pdo->query("DESCRIBE products")->fetchAll(PDO::FETCH_COLUMN);
+    $productCols = $getColumns('products');
     if (!in_array('reserved_qty', $productCols, true)) {
-        $pdo->exec("ALTER TABLE products ADD COLUMN reserved_qty INT(11) DEFAULT 0 AFTER stock_qty");
+        $addColumn('products', 'reserved_qty', 'INT DEFAULT 0', 'stock_qty');
         migrateLog("  - Added reserved_qty to products");
     }
 
     // 3. Add columns to stock_movements table
-    $stockCols = $pdo->query("DESCRIBE stock_movements")->fetchAll(PDO::FETCH_COLUMN);
+    $stockCols = $getColumns('stock_movements');
     $addedProdName = false;
     if (!in_array('product_name', $stockCols, true)) {
-        $pdo->exec("ALTER TABLE stock_movements ADD COLUMN product_name VARCHAR(150) DEFAULT NULL AFTER product_id");
+        $addColumn('stock_movements', 'product_name', 'VARCHAR(150) DEFAULT NULL', 'product_id');
         migrateLog("  - Added product_name to stock_movements");
         $addedProdName = true;
     }
 
     if (!in_array('performer_name', $stockCols, true)) {
-        $pdo->exec("ALTER TABLE stock_movements ADD COLUMN performer_name VARCHAR(100) DEFAULT NULL AFTER performed_by");
+        $addColumn('stock_movements', 'performer_name', 'VARCHAR(100) DEFAULT NULL', 'performed_by');
         migrateLog("  - Added performer_name to stock_movements");
     }
 
     // Backfill product_name in stock_movements if newly added
     if ($addedProdName) {
         try {
-            $pdo->exec("
-                UPDATE stock_movements sm
-                JOIN products p ON sm.product_id = p.id
-                SET sm.product_name = p.name_en
-                WHERE sm.product_name IS NULL OR sm.product_name = ''
-            ");
+            if ($isSqlite) {
+                $pdo->exec("UPDATE stock_movements SET product_name = (SELECT p.name_en FROM products p WHERE p.id = stock_movements.product_id) WHERE (product_name IS NULL OR product_name = '') AND EXISTS (SELECT 1 FROM products p WHERE p.id = stock_movements.product_id)");
+            } else {
+                $pdo->exec("UPDATE stock_movements sm JOIN products p ON sm.product_id = p.id SET sm.product_name = p.name_en WHERE sm.product_name IS NULL OR sm.product_name = ''");
+            }
         } catch (Throwable $t) {
             // Ignored if table is protected by immutable trigger
         }

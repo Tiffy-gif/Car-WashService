@@ -36,7 +36,7 @@ function migrateSmartQueue(bool $force = false): bool {
     }
 
     if (!in_array('base_duration_minutes', $cols, true)) {
-        $pdo->exec("ALTER TABLE services ADD COLUMN base_duration_minutes INT NOT NULL DEFAULT 15 AFTER category_id");
+        $pdo->exec("ALTER TABLE services ADD COLUMN base_duration_minutes INT NOT NULL DEFAULT 15");
         migrateLog("Added 'base_duration_minutes' column to 'services' table.");
 
         // Seed realistic base durations based on service names
@@ -58,28 +58,28 @@ function migrateSmartQueue(bool $force = false): bool {
     }
 
     if (!in_array('estimated_duration_minutes', $ordCols, true)) {
-        $pdo->exec("ALTER TABLE orders ADD COLUMN estimated_duration_minutes INT DEFAULT NULL AFTER vehicle_type");
+        $pdo->exec("ALTER TABLE orders ADD COLUMN estimated_duration_minutes INT DEFAULT NULL");
     }
     if (!in_array('estimated_finish_time', $ordCols, true)) {
-        $pdo->exec("ALTER TABLE orders ADD COLUMN estimated_finish_time DATETIME DEFAULT NULL AFTER estimated_duration_minutes");
+        $pdo->exec("ALTER TABLE orders ADD COLUMN estimated_finish_time DATETIME DEFAULT NULL");
     }
     if (!in_array('actual_duration_minutes', $ordCols, true)) {
-        $pdo->exec("ALTER TABLE orders ADD COLUMN actual_duration_minutes INT DEFAULT NULL AFTER estimated_finish_time");
+        $pdo->exec("ALTER TABLE orders ADD COLUMN actual_duration_minutes INT DEFAULT NULL");
     }
     if (!in_array('delay_reason', $ordCols, true)) {
-        $pdo->exec("ALTER TABLE orders ADD COLUMN delay_reason VARCHAR(255) DEFAULT NULL AFTER actual_duration_minutes");
+        $pdo->exec("ALTER TABLE orders ADD COLUMN delay_reason VARCHAR(255) DEFAULT NULL");
     }
     if (!in_array('delay_logged_at', $ordCols, true)) {
-        $pdo->exec("ALTER TABLE orders ADD COLUMN delay_logged_at DATETIME DEFAULT NULL AFTER delay_reason");
+        $pdo->exec("ALTER TABLE orders ADD COLUMN delay_logged_at DATETIME DEFAULT NULL");
     }
     if (!in_array('delay_logged_by', $ordCols, true)) {
-        $pdo->exec("ALTER TABLE orders ADD COLUMN delay_logged_by INT DEFAULT NULL AFTER delay_logged_at");
+        $pdo->exec("ALTER TABLE orders ADD COLUMN delay_logged_by INT DEFAULT NULL");
     }
     if (!in_array('suggested_bay_id', $ordCols, true)) {
-        $pdo->exec("ALTER TABLE orders ADD COLUMN suggested_bay_id INT DEFAULT NULL AFTER bay_id");
+        $pdo->exec("ALTER TABLE orders ADD COLUMN suggested_bay_id INT DEFAULT NULL");
     }
     if (!in_array('bay_override_reason', $ordCols, true)) {
-        $pdo->exec("ALTER TABLE orders ADD COLUMN bay_override_reason VARCHAR(255) DEFAULT NULL AFTER suggested_bay_id");
+        $pdo->exec("ALTER TABLE orders ADD COLUMN bay_override_reason VARCHAR(255) DEFAULT NULL");
     }
     migrateLog("Orders table columns for smart queue ensured.");
 
@@ -91,16 +91,16 @@ function migrateSmartQueue(bool $force = false): bool {
     }
 
     if (!in_array('base_duration_minutes', $taskCols, true)) {
-        $pdo->exec("ALTER TABLE order_tasks ADD COLUMN base_duration_minutes INT NOT NULL DEFAULT 15 AFTER sequence");
+        $pdo->exec("ALTER TABLE order_tasks ADD COLUMN base_duration_minutes INT NOT NULL DEFAULT 15");
     }
     if (!in_array('estimated_duration_minutes', $taskCols, true)) {
-        $pdo->exec("ALTER TABLE order_tasks ADD COLUMN estimated_duration_minutes INT NOT NULL DEFAULT 15 AFTER base_duration_minutes");
+        $pdo->exec("ALTER TABLE order_tasks ADD COLUMN estimated_duration_minutes INT NOT NULL DEFAULT 15");
     }
     if (!in_array('actual_duration_minutes', $taskCols, true)) {
-        $pdo->exec("ALTER TABLE order_tasks ADD COLUMN actual_duration_minutes INT DEFAULT NULL AFTER estimated_duration_minutes");
+        $pdo->exec("ALTER TABLE order_tasks ADD COLUMN actual_duration_minutes INT DEFAULT NULL");
     }
     if (!in_array('delay_reason', $taskCols, true)) {
-        $pdo->exec("ALTER TABLE order_tasks ADD COLUMN delay_reason VARCHAR(255) DEFAULT NULL AFTER actual_duration_minutes");
+        $pdo->exec("ALTER TABLE order_tasks ADD COLUMN delay_reason VARCHAR(255) DEFAULT NULL");
     }
     migrateLog("Order_tasks table columns for smart queue ensured.");
 
@@ -153,7 +153,11 @@ function migrateSmartQueue(bool $force = false): bool {
     migrateLog("Default Smart Queue settings seeded.");
 
     // 6. Record completed migration
-    $recStmt = $pdo->prepare("INSERT INTO schema_migrations (migration, executed_at) VALUES (?, NOW())");
+    if ($isSqlite) {
+        $recStmt = $pdo->prepare("INSERT OR IGNORE INTO schema_migrations (migration, executed_at) VALUES (?, CURRENT_TIMESTAMP)");
+    } else {
+        $recStmt = $pdo->prepare("INSERT INTO schema_migrations (migration, executed_at) VALUES (?, NOW())");
+    }
     $recStmt->execute(['migrate_smart_queue']);
     migrateLog("Migration 'migrate_smart_queue' recorded in schema_migrations.");
 

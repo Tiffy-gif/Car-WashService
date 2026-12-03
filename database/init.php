@@ -40,7 +40,8 @@ function initDatabase(bool $force = false): void {
             'migrate_performance_reports',
             'migrate_cloud_sync',
             'migrate_disaster_recovery',
-            'migrate_crm_membership_reminders'
+            'migrate_crm_membership_reminders',
+            'migrate_product_category_install_service'
         ];
 
         try {

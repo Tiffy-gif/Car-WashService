@@ -55,6 +55,15 @@ function migrateProductCategoryInstallService(): bool {
         }
     }
 
+    // Record only after both schema and default service setup succeed.
+    if ($isSqlite) {
+        $pdo->prepare('INSERT OR IGNORE INTO schema_migrations (migration) VALUES (?)')
+            ->execute(['migrate_product_category_install_service']);
+    } else {
+        $pdo->prepare('INSERT INTO schema_migrations (migration) VALUES (?) ON DUPLICATE KEY UPDATE executed_at = executed_at')
+            ->execute(['migrate_product_category_install_service']);
+    }
+
     return true;
 }
 

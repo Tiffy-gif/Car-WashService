@@ -17,6 +17,10 @@ require_once dirname(__DIR__, 2) . '/core/MembershipManager.php';
 require_once dirname(__DIR__, 2) . '/core/AuditLogger.php';
 require_once dirname(__DIR__, 2) . '/core/OrderGate.php';
 require_once dirname(__DIR__, 2) . '/core/TelegramNotifier.php';
+// POS is a separate static client and can call this endpoint without visiting
+// index.php first. Ensure additive schema migrations have run before catalog
+// queries (including install_service_id) are used.
+require_once dirname(__DIR__, 2) . '/database/init.php';
 
 function getSlipFileFromInput(?string $base64Data, ?array $uploadedFile = null): ?array {
     if (!empty($uploadedFile) && !empty($uploadedFile['tmp_name'])) {
