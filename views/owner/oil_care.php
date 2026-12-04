@@ -1750,7 +1750,7 @@ include dirname(__DIR__) . '/layouts/header.php';
             <input type="text" id="pwSearchInput" class="pw-search-input" placeholder="Search by name or brand" oninput="handleSearch(this.value)">
         </div>
         <div class="pw-toolbar-right">
-            <?php if ($isProductCatalogView): ?>
+            <?php if (!$isLowStockView): ?>
                 <div class="pw-product-filters">
                     <select id="pwCategoryFilter" class="pw-sort-select" aria-label="Filter by category" onchange="filterByCategory(this.value)">
                         <option value="all">All categories</option>
@@ -1765,7 +1765,8 @@ include dirname(__DIR__) . '/layouts/header.php';
                         <?php endforeach; ?>
                     </select>
                 </div>
-            <?php else: ?>
+            <?php endif; ?>
+            <?php if (!$isProductCatalogView): ?>
                 <?php if (!$isLowStockView): ?><label class="pw-checkbox-label">
                     <input type="checkbox" id="pwHideOutOfStock" onchange="toggleHideOutOfStock(this.checked)">
                     <span>Hide out of stock</span>
@@ -1988,9 +1989,21 @@ include dirname(__DIR__) . '/layouts/header.php';
                                 <button type="button" class="btn-icon-sq pw-view-product" data-product="<?= $productJson ?>" data-category-name="<?= htmlspecialchars($catName, ENT_QUOTES, 'UTF-8') ?>" onclick="openProductDetails(this)" title="View Product" aria-label="View <?= htmlspecialchars($p['name_en'], ENT_QUOTES, 'UTF-8') ?>">
                                     <i class="fa-solid fa-eye"></i>
                                 </button>
+                                <?php if (Auth::can('oil_care.edit')): ?>
                                 <button type="button" class="btn-icon-sq" data-product="<?= $productJson ?>" onclick="openEditProductModal(this)" title="Edit Product" aria-label="Edit <?= htmlspecialchars($p['name_en'], ENT_QUOTES, 'UTF-8') ?>">
                                     <i class="fa-solid fa-pencil"></i>
                                 </button>
+                                <?php endif; ?>
+                                <?php if ($isProductCatalogView && Auth::can('oil_care.delete')): ?>
+                                <form action="" method="POST" onsubmit="return confirm('Delete <?= htmlspecialchars($p['name_en'], ENT_QUOTES) ?> from catalog?');" style="display: inline; margin: 0;">
+                                    <?= csrf_field() ?>
+                                    <input type="hidden" name="action" value="delete_product">
+                                    <input type="hidden" name="product_id" value="<?= $p['id'] ?>">
+                                    <button type="submit" class="btn-icon-sq" style="color: #dc2626;" title="Delete Product" aria-label="Delete <?= htmlspecialchars($p['name_en'], ENT_QUOTES, 'UTF-8') ?>">
+                                        <i class="fa-solid fa-trash-can"></i>
+                                    </button>
+                                </form>
+                                <?php endif; ?>
                                 <div class="pw-stock-action" style="position: relative; display: inline-block;">
                                     <button type="button" class="btn-icon-sq" onclick="toggleRowMenu(event, this)" title="More options">
                                         <i class="fa-solid fa-ellipsis-vertical"></i>

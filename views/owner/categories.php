@@ -95,7 +95,6 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST' && !isset($csrfError)) {
         }
 
         if ($type === 'product' && $installServiceId !== null) {
-            $categoryForMapping = ['code' => $code, 'name_en' => $nameEn];
             $selectedInstallService = null;
             foreach ($installServices as $candidateService) {
                 if ((int)$candidateService['id'] === $installServiceId) {
@@ -103,8 +102,8 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST' && !isset($csrfError)) {
                     break;
                 }
             }
-            if (!$selectedInstallService || !InstallServiceManager::serviceMatchesProductCategory($categoryForMapping, $selectedInstallService)) {
-                $message = 'Choose a technician service that matches this product category.';
+            if (!$selectedInstallService) {
+                $message = 'Choose an active technician service to link with this product category.';
                 $messageType = 'danger';
             }
         }
@@ -153,7 +152,7 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST' && !isset($csrfError)) {
         }
     }
 
-    // 2. Toggle Status
+    // 2. Toggle Status (Protect core system categories from deactivation)
     elseif ($action === 'toggle_status') {
         if (!Auth::can('categories.edit')) {
             $message = 'Permission denied: Cannot edit category status.';
@@ -162,8 +161,16 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST' && !isset($csrfError)) {
             $catId = (int)($_POST['category_id'] ?? 0);
             $newStatus = (int)($_POST['is_active'] ?? 1) === 1 ? 1 : 0;
             if ($catId > 0) {
-                $pdo->prepare("UPDATE categories SET is_active = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?")->execute([$newStatus, $catId]);
-                $message = "Category status updated.";
+                $catStmt = $pdo->prepare("SELECT id, code, name_en FROM categories WHERE id = ?");
+                $catStmt->execute([$catId]);
+                $catRow = $catStmt->fetch(PDO::FETCH_ASSOC);
+                if ($catRow && $newStatus === 0 && in_array($catRow['code'], ['wash', 'repair', 'engine_oil', 'oil_filter', 'fluid', 'care_product', 'spare_part'], true)) {
+                    $message = "Cannot deactivate core system category '{$catRow['name_en']}'.";
+                    $messageType = 'danger';
+                } elseif ($catRow) {
+                    $pdo->prepare("UPDATE categories SET is_active = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?")->execute([$newStatus, $catId]);
+                    $message = "Category status updated.";
+                }
             }
         }
     }
@@ -241,7 +248,7 @@ if ($typeFilter === 'product') {
                 break;
             }
         }
-        if (!$linkedService || !InstallServiceManager::serviceMatchesProductCategory($categoryRow, $linkedService)) {
+        if (!$linkedService) {
             $categoriesMissingInstallService[] = $categoryRow;
         }
     }
@@ -481,11 +488,11 @@ include dirname(__DIR__) . '/layouts/header.php';
                 <div class="grid grid-cols-2" style="gap: 16px;">
                     <div class="form-group">
                         <label class="form-label"><?= htmlspecialchars(__('category_name_en')) ?> *</label>
-                        <input type="text" name="name_en" id="cat_name_en" class="form-input" placeholder="e.g. Engine Detailing" required oninput="autoSuggestSlug(this.value)">
+                        <input type="text" name="name_en" id="cat_name_en" class="form-input" placeholder="e.g. Category name" required oninput="autoSuggestSlug(this.value)">
                     </div>
                     <div class="form-group">
                         <label class="form-label"><?= htmlspecialchars(__('category_name_km')) ?> *</label>
-                        <input type="text" name="name_km" id="cat_name_km" class="form-input" placeholder="e.g. លាងបន្ទប់ម៉ាស៊ីន" required>
+                        <input type="text" name="name_km" id="cat_name_km" class="form-input" placeholder="e.g. ប្រេងម៉ាស៊ីន" required>
                     </div>
                 </div>
 
@@ -551,18 +558,12 @@ function installServiceMatchesCategory(categoryText, serviceName) {
 function syncInstallServiceChoices(code, name) {
     const select = document.getElementById('cat_install_service_id');
     if (!select) return;
-    const categoryText = String(code || '') + ' ' + String(name || '');
-    const currentValue = select.value;
-    let visibleMatches = 0;
     Array.from(select.options).forEach((option, index) => {
         if (index === 0) return;
-        const matched = installServiceMatchesCategory(categoryText, option.dataset.serviceName || option.textContent);
-        option.hidden = !matched;
-        option.disabled = !matched;
-        if (matched) visibleMatches++;
+        option.hidden = false;
+        option.disabled = false;
     });
-    if (currentValue && select.selectedOptions[0]?.disabled) select.value = '';
-    select.dataset.hasMatchingService = visibleMatches > 0 ? '1' : '0';
+    select.dataset.hasMatchingService = select.options.length > 1 ? '1' : '0';
 }
 
 function syncInstallServiceField(type) {
@@ -608,6 +609,7 @@ function openNewCategoryModal(defaultType) {
     document.getElementById('cat_name_en').value = '';
     document.getElementById('cat_name_en').placeholder = type === 'product' ? 'e.g. Engine Oil' : (type === 'service' ? 'e.g. Washing Services' : 'e.g. Utilities');
     document.getElementById('cat_name_km').value = '';
+    document.getElementById('cat_name_km').placeholder = type === 'product' ? 'e.g. ប្រេងម៉ាស៊ីន' : (type === 'service' ? 'e.g. សេវាលាងរថយន្ត' : 'e.g. ថ្លៃទឹកភ្លើង');
     document.getElementById('cat_code').value = '';
     document.getElementById('cat_is_active').checked = true;
     document.getElementById('cat_work_area').value = 'wash';
@@ -641,6 +643,7 @@ function editCategory(btnOrCat) {
     document.getElementById('cat_name_en').value = cat.name_en || '';
     document.getElementById('cat_name_en').placeholder = 'Category name';
     document.getElementById('cat_name_km').value = cat.name_km || '';
+    document.getElementById('cat_name_km').placeholder = type === 'product' ? 'e.g. ប្រេងម៉ាស៊ីន' : (type === 'service' ? 'e.g. សេវាលាងរថយន្ត' : 'e.g. ថ្លៃទឹកភ្លើង');
     document.getElementById('cat_code').value = cat.code || '';
     document.getElementById('cat_is_active').checked = (cat.is_active == 1);
     document.getElementById('cat_work_area').value = (cat.work_area === 'technician') ? 'technician' : 'wash';

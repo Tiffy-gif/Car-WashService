@@ -35,18 +35,23 @@ if (!function_exists('runCloudServiceCleanup')) {
     }
 
     /**
-     * Check whether a service category row is still referenced anywhere before deleting it.
+     * Check whether a category row is still referenced anywhere before deleting it.
      */
-    function cloudCleanupCategoryIsReferenced(PDO $pdo, int $catId, string $catCode): bool {
-        $svcStmt = $pdo->prepare("SELECT COUNT(*) FROM services WHERE category_id = ? OR (category_id IS NULL AND LOWER(category) = ?)");
-        $svcStmt->execute([$catId, strtolower($catCode)]);
-        if ((int)$svcStmt->fetchColumn() > 0) {
-            return true;
+    function cloudCleanupCategoryIsReferenced(PDO $pdo, int $catId, string $catCode, string $catType = 'service'): bool {
+        if ($catType === 'service') {
+            $svcStmt = $pdo->prepare("SELECT COUNT(*) FROM services WHERE category_id = ? OR (category_id IS NULL AND LOWER(category) = ?)");
+            $svcStmt->execute([$catId, strtolower($catCode)]);
+            if ((int)$svcStmt->fetchColumn() > 0) {
+                return true;
+            }
         }
 
         try {
-            $prodStmt = $pdo->prepare("SELECT COUNT(*) FROM products WHERE category_id = ?");
-            $prodStmt->execute([$catId]);
+            $prodSql = $catType === 'product'
+                ? "SELECT COUNT(*) FROM products WHERE category_id = ? OR LOWER(category) = ?"
+                : "SELECT COUNT(*) FROM products WHERE category_id = ?";
+            $prodStmt = $pdo->prepare($prodSql);
+            $prodStmt->execute($catType === 'product' ? [$catId, strtolower($catCode)] : [$catId]);
             if ((int)$prodStmt->fetchColumn() > 0) {
                 return true;
             }
@@ -90,6 +95,8 @@ if (!function_exists('runCloudServiceCleanup')) {
         $linkedProductCategories = 0;
         $fixedProductCategories = 0;
         $linkedSparePartProducts = 0;
+        $deletedTestProducts = [];
+        $updatedKhmerNames = 0;
         $oilChangeServiceId = 0;
 
         $startedTx = !$pdo->inTransaction();
@@ -98,25 +105,54 @@ if (!function_exists('runCloudServiceCleanup')) {
         }
 
         try {
-            // 1. Delete 'Hell' and 'Oils & Parts' service categories after verifying nothing uses them
+            // 1. Delete unused test/misplaced categories ('Hell', 'Oils & Parts', product 'Test')
             $catCandidates = $pdo->query("
-                SELECT id, code, name_en
+                SELECT id, type, code, name_en
                 FROM categories
-                WHERE type = 'service'
-                  AND (LOWER(code) IN ('hell', 'parts') OR LOWER(name_en) IN ('hell', 'oils & parts'))
+                WHERE (type = 'service' AND (LOWER(code) IN ('hell', 'parts') OR LOWER(name_en) IN ('hell', 'oils & parts')))
+                   OR (type = 'product' AND (LOWER(code) = 'test' OR LOWER(name_en) = 'test'))
             ")->fetchAll(PDO::FETCH_ASSOC);
 
-            $delCatStmt = $pdo->prepare("DELETE FROM categories WHERE id = ? AND type = 'service'");
+            $delCatStmt = $pdo->prepare("DELETE FROM categories WHERE id = ?");
             foreach ($catCandidates as $cat) {
                 $catId = (int)$cat['id'];
                 $catCode = (string)($cat['code'] ?? '');
-                if (cloudCleanupCategoryIsReferenced($pdo, $catId, $catCode)) {
+                $catType = (string)($cat['type'] ?? 'service');
+                if (cloudCleanupCategoryIsReferenced($pdo, $catId, $catCode, $catType)) {
                     $skippedCategories[] = $cat['name_en'] . " (#{$catId})";
                     continue;
                 }
                 $delCatStmt->execute([$catId]);
                 if ($delCatStmt->rowCount() > 0) {
                     $deletedCategories[] = $cat['name_en'] . " (#{$catId})";
+                }
+            }
+
+            // 1b. Delete unreferenced leftover test product ('gh')
+            $testProds = $pdo->query("SELECT id, name_en FROM products WHERE LOWER(TRIM(name_en)) = 'gh'")->fetchAll(PDO::FETCH_ASSOC);
+            foreach ($testProds as $tp) {
+                $tpId = (int)$tp['id'];
+                $referenced = false;
+                foreach ([
+                    "SELECT COUNT(*) FROM order_items WHERE product_id = ?",
+                    "SELECT COUNT(*) FROM parts_requests WHERE product_id = ?",
+                    "SELECT COUNT(*) FROM stock_movements WHERE product_id = ?",
+                    "SELECT COUNT(*) FROM service_part_requirements WHERE product_id = ?",
+                ] as $refSql) {
+                    try {
+                        $rStmt = $pdo->prepare($refSql);
+                        $rStmt->execute([$tpId]);
+                        if ((int)$rStmt->fetchColumn() > 0) {
+                            $referenced = true;
+                            break;
+                        }
+                    } catch (Throwable $e) {
+                        // Optional table in partial schemas
+                    }
+                }
+                if (!$referenced) {
+                    $pdo->prepare("DELETE FROM products WHERE id = ?")->execute([$tpId]);
+                    $deletedTestProducts[] = $tp['name_en'] . " (#{$tpId})";
                 }
             }
 
@@ -258,6 +294,26 @@ if (!function_exists('runCloudServiceCleanup')) {
                 }
             }
 
+            // 4d. Fill missing Khmer names for core service category & Oil Change service
+            $kmCatStmt = $pdo->prepare("
+                UPDATE categories
+                SET name_km = ?
+                WHERE type = 'service'
+                  AND LOWER(code) = 'wash'
+                  AND (name_km IS NULL OR TRIM(name_km) = '' OR LOWER(TRIM(name_km)) = LOWER(TRIM(name_en)))
+            ");
+            $kmCatStmt->execute(['សេវាលាងរថយន្ត']);
+            $updatedKhmerNames += $kmCatStmt->rowCount();
+
+            $kmSvcStmt = $pdo->prepare("
+                UPDATE services
+                SET name_km = ?
+                WHERE LOWER(name_en) LIKE '%oil%change%'
+                  AND (name_km IS NULL OR TRIM(name_km) = '' OR LOWER(TRIM(name_km)) = LOWER(TRIM(name_en)))
+            ");
+            $kmSvcStmt->execute(['ប្តូរប្រេងម៉ាស៊ីន']);
+            $updatedKhmerNames += $kmSvcStmt->rowCount();
+
             // Collect DB references before committing so file moves only touch truly unused files
             $inUseFiles = cloudCleanupCollectReferencedBasenames($pdo, 'services')
                 + cloudCleanupCollectReferencedBasenames($pdo, 'products');
@@ -315,6 +371,8 @@ if (!function_exists('runCloudServiceCleanup')) {
             'linked_product_categories' => $linkedProductCategories,
             'fixed_product_categories' => $fixedProductCategories,
             'linked_spare_part_products' => $linkedSparePartProducts,
+            'deleted_test_products' => $deletedTestProducts,
+            'updated_khmer_names' => $updatedKhmerNames,
         ];
     }
 }

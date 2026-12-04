@@ -43,32 +43,6 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST' && !isset($csrfError)) {
         $isActive    = isset($_POST['is_active']) ? 1 : 0;
         $baseDuration = max(1, (int)($_POST['time_small_car'] ?? $_POST['base_duration_minutes'] ?? 15));
         $removeImage = (($_POST['remove_image'] ?? '0') === '1');
-        $partRows = [];
-        $postedPartIds = $_POST['part_product_id'] ?? [];
-        $postedMotorbikeQty = $_POST['part_motorbike_qty'] ?? [];
-        $postedCarQty = $_POST['part_car_qty'] ?? [];
-        $partsValidationError = '';
-        foreach ((array)$postedPartIds as $rowIndex => $postedProductId) {
-            $productId = (int)$postedProductId;
-            if ($productId <= 0) continue;
-            $productCheck = $pdo->prepare("SELECT id FROM products WHERE id = ? AND is_active = 1");
-            $productCheck->execute([$productId]);
-            if (!$productCheck->fetchColumn()) {
-                $partsValidationError = 'Choose an active stock part for every service part link.';
-                break;
-            }
-            $motorbikeQty = max(0, (int)($postedMotorbikeQty[$rowIndex] ?? 0));
-            $carQty = max(0, (int)($postedCarQty[$rowIndex] ?? 0));
-            if ($motorbikeQty > 0) $partRows[] = ['product_id' => $productId, 'vehicle_type' => 'motorbike', 'usual_qty' => $motorbikeQty];
-            if ($carQty > 0) $partRows[] = ['product_id' => $productId, 'vehicle_type' => 'car', 'usual_qty' => $carQty];
-        }
-        $normalizedPartRows = [];
-        foreach ($partRows as $partRow) {
-            $partKey = $partRow['product_id'] . ':' . $partRow['vehicle_type'];
-            if (!isset($normalizedPartRows[$partKey])) $normalizedPartRows[$partKey] = $partRow;
-            else $normalizedPartRows[$partKey]['usual_qty'] += $partRow['usual_qty'];
-        }
-        $partRows = array_values($normalizedPartRows);
 
         // Resolve category_id and category slug
         $categoryError = false;
@@ -109,9 +83,6 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST' && !isset($csrfError)) {
             // Keep the category validation error and do not save.
         } elseif ($nameEn === '' || $nameKm === '') {
             $message = 'Service name in English and Khmer are required.';
-            $messageType = 'danger';
-        } elseif ($partsValidationError !== '') {
-            $message = $partsValidationError;
             $messageType = 'danger';
         } else {
             // Handle optional image upload
@@ -183,16 +154,10 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST' && !isset($csrfError)) {
                 }
 
                 foreach ($vTypes as $vt) {
-                    $usd = (float)($_POST['price_' . $vt] ?? 0.00);
+                    $usd = max(0.00, (float)($_POST['price_' . $vt] ?? 0.00));
                     $khr = (int)round($usd * get_exchange_rate());
-                    $min = (int)($_POST['time_' . $vt] ?? 30);
+                    $min = max(1, (int)($_POST['time_' . $vt] ?? 30));
                     $pStmt->execute([$serviceId, $vt, $usd, $khr, $min]);
-                }
-
-                $pdo->prepare("DELETE FROM service_part_requirements WHERE service_id = ?")->execute([$serviceId]);
-                $partRequirementInsert = $pdo->prepare("INSERT INTO service_part_requirements (service_id, product_id, vehicle_type, usual_qty) VALUES (?, ?, ?, ?)");
-                foreach ($partRows as $partRow) {
-                    $partRequirementInsert->execute([$serviceId, $partRow['product_id'], $partRow['vehicle_type'], $partRow['usual_qty']]);
                 }
 
                 audit_log('PRICE_CHANGE', "Updated price matrix for service '{$nameEn}' (Service #{$serviceId})", 'service', (string)$serviceId);
@@ -262,12 +227,6 @@ $prices = [];
 while ($row = $pricesStmt->fetch()) {
     $prices[$row['service_id']][$row['vehicle_type']] = $row;
 }
-$servicePartProducts = $pdo->query("SELECT id, name_en, category, unit, stock_qty, COALESCE(min_stock_alert, 5) AS min_stock_alert FROM products WHERE is_active = 1 ORDER BY name_en ASC")->fetchAll(PDO::FETCH_ASSOC);
-$servicePartRequirements = [];
-$servicePartsStmt = $pdo->query("SELECT service_id, product_id, vehicle_type, usual_qty FROM service_part_requirements ORDER BY id ASC");
-while ($row = $servicePartsStmt->fetch(PDO::FETCH_ASSOC)) {
-    $servicePartRequirements[(int)$row['service_id']][] = $row;
-}
 
 include dirname(__DIR__) . '/layouts/header.php';
 ?>
@@ -318,8 +277,7 @@ include dirname(__DIR__) . '/layouts/header.php';
         <table class="table js-paginated-table">
             <thead>
                 <tr>
-                    <th style="width: 250px;">Service</th>
-                    <th style="width: 110px;">Base Time</th>
+                    <th style="width: 260px;">Service</th>
                     <th><?= htmlspecialchars(__('motorbike')) ?></th>
                     <th><?= htmlspecialchars(__('small_car')) ?></th>
                     <th><?= htmlspecialchars(__('suv_pickup')) ?></th>
@@ -376,11 +334,6 @@ include dirname(__DIR__) . '/layouts/header.php';
                         </div>
                     </td>
                     <td>
-                        <span class="badge badge-info" style="font-weight: 600; font-size: 11px;">
-                            <i class="fa-regular fa-clock mr-1"></i> <?= (int)($s['base_duration_minutes'] ?? 15) ?> min
-                        </span>
-                    </td>
-                    <td>
                         <?php $p = $sPrices['motorbike'] ?? null; ?>
                         <div><strong><?= $p ? formatUSD((float)$p['price_usd']) : '$0.00' ?></strong></div>
                         <div class="text-xs text-muted"><?= $p ? formatKHR((int)$p['price_khr']) : '0 ៛' ?> • <?= $p ? (int)$p['estimated_minutes'] : 20 ?>m</div>
@@ -409,7 +362,7 @@ include dirname(__DIR__) . '/layouts/header.php';
                     </td>
                     <td style="text-align: right;">
                         <?php if (Auth::can('services.edit')): ?>
-                        <button type="button" class="btn btn-secondary btn-sm" data-service="<?= htmlspecialchars(json_encode($s, JSON_UNESCAPED_UNICODE), ENT_QUOTES, 'UTF-8') ?>" data-prices="<?= htmlspecialchars(json_encode($sPrices, JSON_UNESCAPED_UNICODE), ENT_QUOTES, 'UTF-8') ?>" data-parts="<?= htmlspecialchars(json_encode($servicePartRequirements[(int)$s['id']] ?? [], JSON_UNESCAPED_UNICODE), ENT_QUOTES, 'UTF-8') ?>" onclick="editService(this)" title="<?= htmlspecialchars(__('edit_service')) ?>">
+                        <button type="button" class="btn btn-secondary btn-sm" data-service="<?= htmlspecialchars(json_encode($s, JSON_UNESCAPED_UNICODE), ENT_QUOTES, 'UTF-8') ?>" data-prices="<?= htmlspecialchars(json_encode($sPrices, JSON_UNESCAPED_UNICODE), ENT_QUOTES, 'UTF-8') ?>" onclick="editService(this)" title="<?= htmlspecialchars(__('edit_service')) ?>">
                             <i class="fa-solid fa-pen-to-square"></i>
                         </button>
                         <?php endif; ?>
@@ -434,7 +387,7 @@ include dirname(__DIR__) . '/layouts/header.php';
                 </tr>
                 <?php endforeach; ?>
                 <tr id="serviceNoResults" style="display:<?= empty($services) ? 'table-row' : 'none' ?>;">
-                    <td colspan="8" style="text-align:center;color:var(--text-muted);padding:36px 16px;"><?= empty($services) ? 'No services found. Add a service to get started.' : 'No services match your search.' ?></td>
+                    <td colspan="7" style="text-align:center;color:var(--text-muted);padding:36px 16px;"><?= empty($services) ? 'No services found. Add a service to get started.' : 'No services match your search.' ?></td>
                 </tr>
             </tbody>
         </table>
@@ -531,34 +484,14 @@ include dirname(__DIR__) . '/layouts/header.php';
                     </div>
                 </div>
 
-                <div class="grid grid-cols-2" style="gap: 16px; margin-bottom: 12px;">
-                    <div class="form-group" style="margin-bottom: 0;">
-                        <label class="form-label"><i class="fa-regular fa-clock mr-1" style="color: var(--primary);"></i> Base Time (Small Car, min)</label>
-                        <input type="number" name="base_duration_minutes" id="base_duration_minutes" class="form-input" min="1" max="600" value="30" readonly style="background: var(--bg-subtle);">
-                        <span class="text-xs text-muted">Auto-synced with Small Car time. Washers &amp; technicians use the per-vehicle times below.</span>
-                    </div>
-                    <div class="form-group" style="margin-bottom: 0; display: flex; flex-direction: column; justify-content: flex-end; padding-bottom: 8px;">
-                        <label style="display: flex; align-items: center; gap: 8px; cursor: pointer;">
-                            <input type="checkbox" name="is_active" id="is_active" value="1" checked style="width: 18px; height: 18px;">
-                            <span style="font-weight: 600; font-size: 14px;"><?= htmlspecialchars(__('active')) ?></span>
-                        </label>
-                    </div>
+                <input type="hidden" name="base_duration_minutes" id="base_duration_minutes" value="30">
+                <div class="form-group" style="margin-bottom: 12px;">
+                    <label style="display: flex; align-items: center; gap: 8px; cursor: pointer;">
+                        <input type="checkbox" name="is_active" id="is_active" value="1" checked style="width: 18px; height: 18px;">
+                        <span style="font-weight: 600; font-size: 14px;"><?= htmlspecialchars(__('active')) ?></span>
+                    </label>
+                    <div class="text-xs text-muted" style="margin-top: 4px;">Washers &amp; technicians use the per-vehicle times configured below.</div>
                 </div>
-
-                <section class="form-group" style="margin-top:16px;padding:14px;border:1px solid var(--border);border-radius:var(--radius-md);background:var(--bg-subtle);">
-                    <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:6px;">
-                        <div>
-                            <label class="form-label" style="margin:0;">Parts used for this service</label>
-                            <div class="text-xs text-muted">Set the usual request quantity separately for motorbikes and cars. Technicians still submit requests manually.</div>
-                        </div>
-                        <button type="button" class="btn btn-secondary btn-sm" onclick="addServicePartRequirementRow()"><i class="fa-solid fa-plus"></i> Add part</button>
-                    </div>
-                    <div style="display:grid;grid-template-columns:minmax(220px,2fr) 1fr 1fr 36px;gap:8px;padding:6px 2px;color:var(--text-muted);font-size:11px;font-weight:700;">
-                        <span>Stock part</span><span>Motorbike usual qty</span><span>Car usual qty</span><span></span>
-                    </div>
-                    <div id="servicePartRequirementRows"></div>
-                    <div id="servicePartsNoOptions" class="text-xs text-muted" style="display:none;padding:8px 2px;">No active stock parts are available. Add stock products first.</div>
-                </section>
 
                 <!-- Service Picture Upload Field -->
                 <div class="form-group" style="margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--border); margin-bottom: 14px;">
@@ -606,11 +539,11 @@ include dirname(__DIR__) . '/layouts/header.php';
                         <div class="grid grid-cols-2" style="gap: 8px;">
                             <div>
                                 <label class="text-xs text-muted">Price ($)</label>
-                                <input type="number" step="0.25" name="price_motorbike" id="price_motorbike" class="form-input" value="1.50" required>
+                                <input type="number" step="0.25" min="0" name="price_motorbike" id="price_motorbike" class="form-input" value="1.50" required>
                             </div>
                             <div>
                                 <label class="text-xs text-muted">Time (min)</label>
-                                <input type="number" name="time_motorbike" id="time_motorbike" class="form-input" value="20" required>
+                                <input type="number" min="1" max="600" name="time_motorbike" id="time_motorbike" class="form-input" value="20" required>
                             </div>
                         </div>
                     </div>
@@ -623,11 +556,11 @@ include dirname(__DIR__) . '/layouts/header.php';
                         <div class="grid grid-cols-2" style="gap: 8px;">
                             <div>
                                 <label class="text-xs text-muted">Price ($)</label>
-                                <input type="number" step="0.25" name="price_small_car" id="price_small_car" class="form-input" value="3.50" required>
+                                <input type="number" step="0.25" min="0" name="price_small_car" id="price_small_car" class="form-input" value="3.50" required>
                             </div>
                             <div>
                                 <label class="text-xs text-muted">Time (min)</label>
-                                <input type="number" name="time_small_car" id="time_small_car" class="form-input" value="30" required oninput="syncBaseDurationFromSmallCar(this.value)">
+                                <input type="number" min="1" max="600" name="time_small_car" id="time_small_car" class="form-input" value="30" required oninput="syncBaseDurationFromSmallCar(this.value)">
                             </div>
                         </div>
                     </div>
@@ -640,11 +573,11 @@ include dirname(__DIR__) . '/layouts/header.php';
                         <div class="grid grid-cols-2" style="gap: 8px;">
                             <div>
                                 <label class="text-xs text-muted">Price ($)</label>
-                                <input type="number" step="0.25" name="price_suv_pickup" id="price_suv_pickup" class="form-input" value="5.00" required>
+                                <input type="number" step="0.25" min="0" name="price_suv_pickup" id="price_suv_pickup" class="form-input" value="5.00" required>
                             </div>
                             <div>
                                 <label class="text-xs text-muted">Time (min)</label>
-                                <input type="number" name="time_suv_pickup" id="time_suv_pickup" class="form-input" value="40" required>
+                                <input type="number" min="1" max="600" name="time_suv_pickup" id="time_suv_pickup" class="form-input" value="40" required>
                             </div>
                         </div>
                     </div>
@@ -657,11 +590,11 @@ include dirname(__DIR__) . '/layouts/header.php';
                         <div class="grid grid-cols-2" style="gap: 8px;">
                             <div>
                                 <label class="text-xs text-muted">Price ($)</label>
-                                <input type="number" step="0.25" name="price_van_truck" id="price_van_truck" class="form-input" value="7.00" required>
+                                <input type="number" step="0.25" min="0" name="price_van_truck" id="price_van_truck" class="form-input" value="7.00" required>
                             </div>
                             <div>
                                 <label class="text-xs text-muted">Time (min)</label>
-                                <input type="number" name="time_van_truck" id="time_van_truck" class="form-input" value="50" required>
+                                <input type="number" min="1" max="600" name="time_van_truck" id="time_van_truck" class="form-input" value="50" required>
                             </div>
                         </div>
                     </div>
@@ -953,57 +886,6 @@ function removeServiceImage() {
     document.getElementById('svc_img_remove_btn').style.display = 'none';
 }
 
-const servicePartOptions = <?= json_encode($servicePartProducts, JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_AMP | JSON_HEX_QUOT) ?>;
-
-function addServicePartRequirementRow(part = {}) {
-    const container = document.getElementById('servicePartRequirementRows');
-    if (!container) return;
-    const row = document.createElement('div');
-    row.style.cssText = 'display:grid;grid-template-columns:minmax(220px,2fr) 1fr 1fr 36px;gap:8px;align-items:center;margin-bottom:8px;';
-    const select = document.createElement('select');
-    select.name = 'part_product_id[]';
-    select.className = 'form-input';
-    select.innerHTML = '<option value="">Choose stock part</option>';
-    (servicePartOptions || []).forEach(product => {
-        const option = document.createElement('option');
-        option.value = String(product.id);
-        option.textContent = product.name_en + " - Stock " + product.stock_qty + " " + (product.unit || "");
-        if (String(part.product_id || '') === String(product.id)) option.selected = true;
-        select.appendChild(option);
-    });
-    const motorbikeQty = document.createElement('input');
-    motorbikeQty.type = 'number'; motorbikeQty.name = 'part_motorbike_qty[]'; motorbikeQty.className = 'form-input';
-    motorbikeQty.min = '0'; motorbikeQty.step = '1'; motorbikeQty.value = String(part.vehicle_type === 'motorbike' ? (part.usual_qty || 0) : (part.motorbike_qty || 0));
-    motorbikeQty.placeholder = '0'; motorbikeQty.setAttribute('aria-label', 'Usual motorbike quantity');
-    const carQty = document.createElement('input');
-    carQty.type = 'number'; carQty.name = 'part_car_qty[]'; carQty.className = 'form-input';
-    carQty.min = '0'; carQty.step = '1'; carQty.value = String(part.vehicle_type === 'car' ? (part.usual_qty || 0) : (part.car_qty || 0));
-    carQty.placeholder = '0'; carQty.setAttribute('aria-label', 'Usual car quantity');
-    const remove = document.createElement('button');
-    remove.type = 'button'; remove.className = 'btn btn-secondary btn-sm'; remove.innerHTML = '<i class="fa-solid fa-xmark"></i>';
-    remove.title = 'Remove part link'; remove.onclick = () => row.remove();
-    row.append(select, motorbikeQty, carQty, remove);
-    container.appendChild(row);
-    const emptyNotice = document.getElementById('servicePartsNoOptions');
-    if (emptyNotice) emptyNotice.style.display = (servicePartOptions || []).length ? 'none' : 'block';
-}
-
-function setServicePartRequirements(parts = []) {
-    const container = document.getElementById('servicePartRequirementRows');
-    if (!container) return;
-    container.innerHTML = '';
-    const grouped = new Map();
-    (parts || []).forEach(part => {
-        const key = String(part.product_id);
-        if (!grouped.has(key)) grouped.set(key, { product_id: part.product_id, motorbike_qty: 0, car_qty: 0 });
-        const row = grouped.get(key);
-        if (part.vehicle_type === 'motorbike') row.motorbike_qty = Number(part.usual_qty || 0);
-        if (part.vehicle_type === 'car') row.car_qty = Number(part.usual_qty || 0);
-    });
-    if (grouped.size) grouped.forEach(part => addServicePartRequirementRow(part));
-    else addServicePartRequirementRow();
-}
-
 function syncBaseDurationFromSmallCar(val) {
     const baseInput = document.getElementById('base_duration_minutes');
     if (baseInput) {
@@ -1034,7 +916,6 @@ function openNewServiceModal() {
     selectIconChoice(defaultCat.icon || 'fa-shower');
     document.getElementById('is_active').checked = true;
     document.getElementById('base_duration_minutes').value = '30';
-    setServicePartRequirements([]);
 
     document.getElementById('price_motorbike').value = '1.50';
     document.getElementById('time_motorbike').value = '20';
@@ -1052,12 +933,10 @@ function openNewServiceModal() {
 
 function editService(btn, prices) {
     let s = btn;
-    let serviceParts = [];
     if (btn && btn.getAttribute && btn.getAttribute('data-service')) {
         try {
             s = JSON.parse(btn.getAttribute('data-service'));
             prices = JSON.parse(btn.getAttribute('data-prices') || '{}');
-            serviceParts = JSON.parse(btn.getAttribute('data-parts') || '[]');
         } catch (e) {
             console.error('Error parsing service data:', e);
             return;
@@ -1083,7 +962,6 @@ function editService(btn, prices) {
     selectIconChoice(s.icon || matchedCat.icon || 'fa-shower');
     document.getElementById('is_active').checked = (s.is_active == 1);
     document.getElementById('base_duration_minutes').value = s.base_duration_minutes || '15';
-    setServicePartRequirements(serviceParts);
 
     const m = prices.motorbike || { price_usd: 1.50, estimated_minutes: 20 };
     const sc = prices.small_car || { price_usd: 3.50, estimated_minutes: 30 };

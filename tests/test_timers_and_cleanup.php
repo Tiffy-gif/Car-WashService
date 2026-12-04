@@ -214,6 +214,13 @@ if (function_exists('runCloudServiceCleanup')) {
     $pdo->prepare("INSERT INTO products (name_en, name_km, category, category_id, price_usd, price_khr, stock_qty, is_active) VALUES ('Air Freshener Can', 'ទឹកអប់', 'care_product', ?, 3.00, 12300, 10, 1)")->execute([$repairCatId]);
     $prodCareId = (int)$pdo->lastInsertId();
 
+    // Seed leftover test category & 'gh' test product and ensure cleanup removes them when unreferenced
+    $pdo->prepare("INSERT INTO categories (type, work_area, code, name_en, name_km, is_active) VALUES ('product', 'wash', 'test', 'Test', 'សាកល្បង', 0)")->execute();
+    $pdo->prepare("INSERT INTO products (name_en, name_km, category, category_id, price_usd, price_khr, stock_qty, is_active) VALUES ('gh', 'gh', 'engine_oil', 3, 35.00, 143500, 12, 1)")->execute();
+
+    $pdo->prepare("UPDATE categories SET name_en = 'Washing Services', name_km = 'Washing Services' WHERE type = 'service' AND code = 'wash'")->execute();
+    $pdo->prepare("UPDATE services SET name_km = 'Oil Change' WHERE LOWER(name_en) LIKE '%oil%change%'")->execute();
+
     $res1 = runCloudServiceCleanup($pdo, [
         'services_upload_dir' => $tmpUploads,
         'image_backup_dir' => $tmpBackup,
@@ -240,6 +247,25 @@ if (function_exists('runCloudServiceCleanup')) {
     assertTrue(str_contains($categoriesViewSrc, 'Technician Service'), 'Product Categories table has a Technician Service column');
     $oilCareViewSrc = (string)file_get_contents($rootDir . '/views/owner/oil_care.php');
     assertTrue(str_contains($oilCareViewSrc, 'prod_install_service_id') && str_contains($oilCareViewSrc, 'No technician service link'), 'Products view has Technician Service edit field and missing-link warning');
+
+    // Products list Delete visibility, Edit auth check, Manage Stock category filters, Category dropdown availability & test data cleanup
+    assertTrue(str_contains($oilCareViewSrc, 'isProductCatalogView && Auth::can(\'oil_care.delete\')'), 'Product List exposes standalone Delete Product button for authorized users');
+    assertTrue(preg_match('/if\s*\(Auth::can\(\'oil_care\.edit\'\)\).*?openEditProductModal/s', $oilCareViewSrc) === 1, 'Edit Product button is gated by Auth::can(\'oil_care.edit\')');
+    assertTrue(preg_match('/pw-toolbar-right[\s\S]*?if\s*\(!\$isLowStockView\)\s*:[\s\S]*?pwCategoryFilter/', $oilCareViewSrc) === 1, 'Category & Brand filters are also available on Manage Stock');
+    assertTrue(!str_contains($categoriesViewSrc, 'option.hidden = !matched'), 'Add/Edit Product Category dropdown does not hide technician services before/after typing');
+    assertTrue(str_contains($categoriesViewSrc, 'ប្រេងម៉ាស៊ីន'), 'Add Product Category modal uses a product Khmer placeholder');
+    assertSameVal(0, (int)$pdo->query("SELECT COUNT(*) FROM categories WHERE type = 'product' AND code = 'test'")->fetchColumn(), 'Unused Test product category is deleted');
+    assertSameVal(0, (int)$pdo->query("SELECT COUNT(*) FROM products WHERE LOWER(name_en) = 'gh'")->fetchColumn(), 'Unused test product gh is deleted');
+
+    // Services & Categories cleanup checks
+    assertTrue(!str_contains($categoriesViewSrc, '!InstallServiceManager::serviceMatchesProductCategory($categoryRow, $linkedService)'), 'categories.php warning check does not use stale serviceMatchesProductCategory restriction');
+    assertTrue(preg_match('/elseif\s*\(\$action\s*===\s*\'toggle_status\'\)\s*\{[\s\S]*?in_array\(\$catRow\[\'code\'\],\s*\[\'wash\',\s*\'repair\'/', $categoriesViewSrc) === 1, 'categories.php toggle_status protects core system categories from accidental deactivation');
+    $servicesViewSrc = (string)file_get_contents($rootDir . '/views/owner/services.php');
+    assertTrue(!str_contains($servicesViewSrc, '>Base Time</th>'), 'services.php removes redundant Base Time column from table header');
+    assertTrue(str_contains($servicesViewSrc, 'type="hidden" name="base_duration_minutes"') && str_contains($servicesViewSrc, 'min="0"'), 'services.php hides Base Time input and enforces min="0" on prices');
+    assertTrue(preg_match('/max\(0\.00,\s*\(float\)/', $servicesViewSrc) === 1 && preg_match('/max\(1,\s*\(int\)/', $servicesViewSrc) === 1, 'services.php clamps prices and minutes server-side');
+    assertSameVal('សេវាលាងរថយន្ត', (string)$pdo->query("SELECT name_km FROM categories WHERE type = 'service' AND code = 'wash' LIMIT 1")->fetchColumn(), 'Washing Services has Khmer name_km after cleanup');
+    assertSameVal('ប្តូរប្រេងម៉ាស៊ីន', (string)$pdo->query("SELECT name_km FROM services WHERE LOWER(name_en) LIKE '%oil%change%' LIMIT 1")->fetchColumn(), 'Oil Change service has Khmer name_km after cleanup');
 
     $hellCount = (int)$pdo->query("SELECT COUNT(*) FROM categories WHERE type = 'service' AND code = 'hell'")->fetchColumn();
     $partsCount = (int)$pdo->query("SELECT COUNT(*) FROM categories WHERE type = 'service' AND code = 'parts'")->fetchColumn();
